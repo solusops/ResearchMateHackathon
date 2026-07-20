@@ -1,0 +1,5 @@
+# The RAG observability benchmark corpus is content-addressed: corpus.v1.json
+# freezes the SHA-256 of each file's raw bytes. Windows checkouts with
+# core.autocrlf=true otherwise rewrite LF to CRLF on checkout, silently
+# changing the bytes and breaking hash verification. Force LF for these.
+backend/benchmarks/rag/corpus/*.txt text eol=lf

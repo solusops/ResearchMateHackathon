@@ -1,0 +1,234 @@
+.nucleic-visual {
+  --ink: #173452;
+  --paper: #f8f4ed;
+  --line: #cbd7df;
+  color: var(--ink);
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.nucleic-toolbar {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-bottom: 0;
+  border-radius: 12px 12px 0 0;
+  background: #fffdf9;
+}
+.nucleic-toolbar__modes, .nucleic-toolbar__status { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.nucleic-toolbar button, .nucleic-structure-tools button, .nucleic-structure-tools select {
+  min-height: 32px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  padding: 5px 11px;
+  color: #526a7c;
+  font: 650 12px ui-monospace, SFMono-Regular, Consolas, monospace;
+  cursor: pointer;
+}
+.nucleic-structure-tools select { max-width: 130px; }
+.nucleic-toolbar button[aria-pressed="true"], .nucleic-structure-tools button[aria-pressed="true"] { border-color: #315e8a; background: #eaf1f6; color: #173f66; }
+.nucleic-toolbar__status span { border: 1px solid #d9e1e6; border-radius: 999px; padding: 4px 8px; color: #5c7182; font: 650 11px ui-monospace, SFMono-Regular, monospace; }
+.nucleic-toolbar__status .is-warning { border-color: #e5c98d; color: #8c6418; background: #fff7e6; }
+
+.nucleic-viewport {
+  position: relative;
+  height: clamp(430px, 58vh, 590px);
+  min-height: 430px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  background: var(--paper);
+}
+.nucleic-helix-stage, .nucleic-helix-canvas { position: absolute; inset: 0; }
+.nucleic-callout {
+  position: absolute;
+  z-index: 3;
+  border: 1px solid rgba(49, 94, 138, .28);
+  border-radius: 4px;
+  background: rgba(255, 253, 249, .86);
+  padding: 4px 7px;
+  color: #264967;
+  font: 650 12px ui-monospace, SFMono-Regular, monospace;
+  pointer-events: none;
+  backdrop-filter: blur(4px);
+}
+.nucleic-callout::after { position: absolute; content: ""; width: 48px; border-top: 1px solid rgba(38, 73, 103, .55); transform-origin: left; }
+.nucleic-callout.is-backbone { left: 7%; top: 24%; }
+.nucleic-callout.is-backbone::after { left: 100%; top: 50%; transform: rotate(14deg); }
+.nucleic-callout.is-pairs { right: 7%; top: 42%; }
+.nucleic-callout.is-pairs::after { right: 100%; top: 50%; transform: rotate(174deg); }
+.nucleic-callout.is-major { right: 9%; top: 20%; }
+.nucleic-callout.is-major::after { right: 100%; top: 50%; transform: rotate(164deg); }
+.nucleic-callout.is-minor { left: 9%; top: 56%; }
+.nucleic-callout.is-minor::after { left: 100%; top: 50%; transform: rotate(-12deg); }
+.nucleic-callout.is-five { left: 18%; bottom: 13%; }
+.nucleic-callout.is-five::after { display: none; }
+.nucleic-callout.is-three { right: 18%; top: 13%; }
+.nucleic-callout.is-three::after { display: none; }
+
+.nucleic-legend {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  z-index: 4;
+  display: flex;
+  gap: 7px;
+  border: 1px solid rgba(203, 215, 223, .88);
+  border-radius: 5px;
+  background: rgba(255, 253, 249, .86);
+  padding: 4px 6px;
+  backdrop-filter: blur(5px);
+}
+.nucleic-legend span { display: flex; align-items: center; gap: 4px; color: #445d70; font: 700 11px ui-monospace, SFMono-Regular, monospace; }
+.nucleic-legend i, .nucleic-chain-overlay i { width: 9px; height: 9px; border-radius: 50%; }
+
+.nucleotide-chemistry { position: absolute; inset: 0; display: grid; place-items: center; }
+.nucleotide-chemistry__svg { width: min(92%, 760px); height: calc(100% - 54px); overflow: visible; }
+.nucleotide-chemistry__bases { position: absolute; left: 50%; bottom: 12px; display: flex; gap: 6px; transform: translateX(-50%); }
+.nucleotide-chemistry__bases button { width: 36px; height: 36px; border: 2px solid var(--base-color); border-radius: 50%; background: #fffdf9; color: #173452; font: 750 13px ui-monospace, SFMono-Regular, monospace; cursor: pointer; }
+.nucleotide-chemistry__bases button[aria-pressed="true"] { color: white; background: var(--base-color); box-shadow: 0 0 0 3px rgba(23, 52, 82, .08); }
+
+.nucleobase-chemistry { position: absolute; inset: 0; display: grid; place-items: center; }
+.nucleobase-chemistry svg { width: min(94%, 820px); height: calc(100% - 76px); overflow: visible; }
+.nucleobase-chemistry__note {
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  bottom: 12px;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  border: 1px solid #cbd7df;
+  border-radius: 7px;
+  background: rgba(255, 253, 249, .92);
+  padding: 8px 10px;
+  color: #526a7c;
+  font-size: 12px;
+}
+.nucleobase-chemistry__note strong { color: #173452; font: 700 16px "Libre Caslon Text", Georgia, serif; text-transform: capitalize; }
+.nucleobase-chemistry__note span:nth-child(2) { font: 700 12px ui-monospace, SFMono-Regular, Consolas, monospace; }
+.nucleobase-chemistry__note span:last-child { margin-left: auto; }
+
+.nucleic-comparison { position: absolute; inset: 0; display: grid; place-items: center; }
+.nucleic-comparison svg { width: min(95%, 800px); height: 92%; }
+
+.nucleic-viewport .protein-molstar { inset: 0; }
+.nucleic-structure-tools { position: absolute; left: 8px; bottom: 8px; z-index: 6; display: flex; gap: 3px; border: 1px solid var(--line); border-radius: 6px; background: rgba(255,253,249,.88); padding: 3px; backdrop-filter: blur(5px); }
+.nucleic-chain-overlay { position: absolute; top: 8px; right: 8px; z-index: 6; display: grid; justify-items: end; gap: 3px; }
+.nucleic-chain-overlay button { display: flex; align-items: center; gap: 5px; border: 1px solid #cbd7df; border-radius: 4px; background: rgba(255,253,249,.88); padding: 6px 8px; color: #264967; font: 650 12px ui-monospace, SFMono-Regular, monospace; cursor: pointer; }
+.nucleic-chain-overlay button[aria-pressed="true"] { border-color: #315e8a; background: #eaf1f6; }
+.nucleic-structure-meta { position: absolute; left: 8px; top: 8px; z-index: 6; display: flex; gap: 4px; }
+.nucleic-structure-meta span { border: 1px solid #cbd7df; border-radius: 4px; background: rgba(255,253,249,.86); padding: 4px 7px; color: #526a7c; font: 650 11px ui-monospace, SFMono-Regular, monospace; backdrop-filter: blur(5px); }
+.nucleic-runtime-error { position: absolute; left: 12px; right: 12px; top: 12px; z-index: 8; border: 1px solid #d69586; border-radius: 6px; background: #fff0eb; padding: 9px 11px; color: #8b392d; font-size: 13px; }
+
+.nucleic-sequence-strip { display: grid; grid-template-columns: 28px minmax(0, 1fr) 28px; align-items: center; gap: 6px; border: 1px solid var(--line); border-top: 0; background: #fffdf9; padding: 7px 9px; color: #5b7081; font: 650 11px ui-monospace, SFMono-Regular, monospace; }
+.nucleic-sequence-strip code { overflow: hidden; color: #173452; font-size: 12px; letter-spacing: .12em; text-overflow: ellipsis; white-space: nowrap; }
+.nucleic-caption { margin: 0; border: 1px solid var(--line); border-top: 0; border-radius: 0 0 12px 12px; padding: 9px 11px; background: #fbfaf7; color: #4e6679; font-size: 13px; line-height: 1.45; }
+.nucleic-details { margin-top: 9px; color: #5e7486; font-size: 12px; line-height: 1.5; }
+.nucleic-details summary { cursor: pointer; font-weight: 700; }
+.nucleic-details ul { margin: 5px 0; padding-left: 18px; }
+.nucleic-warning { margin-top: 7px; border-left: 2px solid #cf9937; padding: 6px 9px; color: #815e20; font-size: 12px; }
+
+.nucleobase-molecule, .nucleobase-molecule__canvas { position: absolute; inset: 0; }
+.nucleobase-molecule__canvas canvas { display: block; }
+.molecule-atom-label {
+  position: absolute;
+  z-index: 5;
+  transform: translate(-50%, -50%);
+  border: 1px solid rgba(23, 52, 82, .25);
+  border-radius: 999px;
+  background: rgba(255, 253, 249, .92);
+  min-width: 25px;
+  padding: 3px 6px;
+  color: #173452;
+  font: 800 12px ui-monospace, SFMono-Regular, Consolas, monospace;
+  line-height: 1;
+  text-align: center;
+  pointer-events: none;
+  box-shadow: 0 2px 8px rgba(23, 52, 82, .08);
+}
+.nucleobase-molecule__identity {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  z-index: 6;
+  display: grid;
+  gap: 2px;
+  border-left: 3px solid #d9544d;
+  background: rgba(255, 253, 249, .9);
+  padding: 8px 11px;
+  backdrop-filter: blur(7px);
+}
+.nucleobase-molecule__identity strong { color: #173452; font: 700 19px "Libre Caslon Text", Georgia, serif; text-transform: capitalize; }
+.nucleobase-molecule__identity span { color: #526a7c; font: 650 11px ui-monospace, SFMono-Regular, Consolas, monospace; }
+.nucleobase-molecule__controls { position: absolute; top: 14px; right: 14px; z-index: 6; display: flex; gap: 5px; }
+.nucleobase-molecule__controls button {
+  min-height: 34px;
+  border: 1px solid #bdcbd5;
+  border-radius: 6px;
+  background: rgba(255, 253, 249, .92);
+  padding: 6px 10px;
+  color: #294f70;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  backdrop-filter: blur(7px);
+}
+.nucleobase-molecule__controls button[aria-pressed="true"] { border-color: #315e8a; background: #eaf1f6; }
+.nucleobase-molecule__legend {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  z-index: 6;
+  display: grid;
+  gap: 5px;
+  border: 1px solid rgba(189, 203, 213, .9);
+  border-radius: 7px;
+  background: rgba(255, 253, 249, .9);
+  padding: 8px 10px;
+  backdrop-filter: blur(7px);
+}
+.nucleobase-molecule__legend span { display: flex; align-items: center; gap: 6px; color: #3f586c; font-size: 11px; }
+.nucleobase-molecule__legend i { width: 10px; height: 10px; border: 1px solid rgba(23,52,82,.18); border-radius: 50%; }
+.nucleobase-molecule__legend b { margin-left: auto; color: #6a7d8d; font: 700 10px ui-monospace, SFMono-Regular, Consolas, monospace; }
+.nucleobase-molecule__inspector {
+  position: absolute;
+  left: 14px;
+  bottom: 14px;
+  z-index: 6;
+  display: grid;
+  gap: 2px;
+  min-width: 200px;
+  border: 1px solid #c5d2dc;
+  border-radius: 7px;
+  background: rgba(255, 253, 249, .9);
+  padding: 8px 10px;
+  color: #64798a;
+  font-size: 12px;
+  backdrop-filter: blur(7px);
+}
+.nucleobase-molecule__inspector.is-active { border-color: #7ea0bd; }
+.nucleobase-molecule__inspector strong { color: #173452; font-size: 13px; }
+.nucleobase-molecule__inspector span { line-height: 1.35; }
+
+.nucleic-visual .attention-evidence { margin-top: 14px; }
+.nucleic-visual .attention-evidence summary { font-size: 13px; }
+.nucleic-visual .attention-evidence__claim p { font-size: 13px; line-height: 1.5; }
+.nucleic-visual .attention-evidence__source { font-size: 12px; }
+.nucleic-visual .attention-badge { font-size: 11px; }
+
+@media (max-width: 720px) {
+  .nucleic-viewport { height: 440px; min-height: 440px; }
+  .nucleic-toolbar { align-items: flex-start; }
+  .nucleic-toolbar__status { justify-content: flex-end; }
+  .nucleic-callout::after { width: 28px; }
+  .nucleobase-molecule__legend { left: 14px; right: auto; bottom: 70px; grid-template-columns: repeat(2, auto); }
+  .nucleobase-molecule__inspector { right: 14px; min-width: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nucleic-visual * { scroll-behavior: auto !important; }
+}

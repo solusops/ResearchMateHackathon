@@ -1,0 +1,12 @@
+{
+  "preset_id": "anshuman-normal-custom",
+  "display_name": "Anshuman-Normal-Custom",
+  "model_id": "pocket-tts",
+  "voice_mode": "preset",
+  "format": "pocket-voice-state",
+  "revision": "pinned",
+  "sample_rate": 24000,
+  "channels": 1,
+  "sha256": "482810ac4e9d91b92077793770f1872a904a314c92fb1d196f14c88e9576fbd7",
+  "artifact": "voice_state.safetensors"
+}

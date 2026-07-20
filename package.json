@@ -1,0 +1,38 @@
+{
+  "name": "study-buddy",
+  "version": "1.0.0",
+  "private": true,
+  "main": "electron/main.js",
+  "workspaces": [
+    "frontend"
+  ],
+  "scripts": {
+    "postinstall": "uv sync --directory backend",
+    "setup": "npm install",
+    "setup:node": "npm install --ignore-scripts",
+    "setup:backend": "uv sync --directory backend",
+    "setup:tts": "uv run --directory backend python -m app.benchmarks.tts_asset_setup --yes",
+    "dev": "concurrently -n frontend,backend -c cyan,yellow \"npm run dev --workspace frontend\" \"uv run --directory backend uvicorn app.main:app --reload --host 127.0.0.1 --port 8765 --ws-max-size 67108864\"",
+    "dev:docker": "concurrently -n frontend,backend -c cyan,yellow \"npm run dev --workspace frontend -- --host 0.0.0.0\" \"uv run --directory backend uvicorn app.main:app --reload --host 0.0.0.0 --port 8765 --ws-max-size 67108864\"",
+    "dev:electron": "concurrently \"npm run dev --workspace frontend\" \"cross-env NODE_ENV=development electron .\"",
+    "build": "npm run build --workspace frontend && electron-forge make",
+    "build:frontend": "npm run build --workspace frontend",
+    "test:frontend": "npm run test --workspace frontend -- --run",
+    "test:backend": "uv run --directory backend pytest tests/ -v"
+  },
+  "config": {
+    "forge": {
+      "packagerConfig": {
+        "extraResource": [
+          "assets"
+        ]
+      }
+    }
+  },
+  "devDependencies": {
+    "@electron-forge/cli": "^7.4.0",
+    "concurrently": "^8.2.0",
+    "cross-env": "^7.0.3",
+    "electron": "^31.0.0"
+  }
+}

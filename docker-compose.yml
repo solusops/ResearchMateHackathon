@@ -1,0 +1,16 @@
+services:
+  researchmate:
+    build:
+      context: .
+    env_file:
+      - backend/.env
+    environment:
+      ALLOWED_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
+    ports:
+      - "5173:5173"
+      - "8765:8765"
+    volumes:
+      - studybuddy-data:/root/.studybuddy
+
+volumes:
+  studybuddy-data:

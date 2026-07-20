@@ -1,0 +1,70 @@
+.thermo-visual {
+  --thermo-ink: #193957;
+  --thermo-paper: #f8f4ed;
+  --thermo-line: #cad6de;
+  overflow: hidden;
+  color: var(--thermo-ink);
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+.thermo-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 46px; border: 1px solid var(--thermo-line); border-radius: 12px 12px 0 0; background: #fffdf9; padding: 5px 8px; }
+.thermo-processes, .thermo-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.thermo-toolbar button, .thermo-control-strip button { min-height: 32px; border: 1px solid transparent; border-radius: 7px; background: transparent; padding: 5px 10px; color: #526a7c; font-size: 12px; font-weight: 700; cursor: pointer; }
+.thermo-toolbar button[aria-pressed="true"], .thermo-control-strip button[aria-pressed="true"] { border-color: #315e8a; background: #eaf1f6; color: #173f66; }
+.thermo-actions button { border-color: #d1dbe2; background: #fbfaf7; }
+.thermo-stage { display: grid; grid-template-columns: minmax(360px, 1.08fr) minmax(330px, .92fr); min-height: 560px; border: 1px solid var(--thermo-line); background: var(--thermo-paper); }
+.thermo-piston { position: relative; min-height: 560px; border-right: 1px solid var(--thermo-line); }
+.thermo-piston svg { display: block; width: 100%; height: 100%; min-height: 560px; }
+.thermo-particle { opacity: .9; animation: thermo-jitter var(--particle-duration) ease-in-out infinite alternate; }
+.thermo-piston-head { transition: transform .25s ease-out; }
+.thermo-work-arrow, .thermo-heat-arrow { font-size: 12px; font-weight: 750; }
+.thermo-work-arrow.is-in, .thermo-heat-arrow.is-in { color: #d75c46; }
+.thermo-work-arrow.is-out, .thermo-heat-arrow.is-out { color: #3575a8; }
+.thermo-insulated { fill: #697e8f; font-size: 11px; }
+.thermo-scene-readout text:nth-child(odd) { fill: #6c7f8e; font-size: 11px; font-weight: 750; }
+.thermo-scene-readout text:nth-child(even) { fill: #193957; font-size: 12px; font-weight: 700; }
+.thermo-analysis { display: grid; grid-template-rows: minmax(280px, 1fr) auto auto; gap: 10px; padding: 12px; }
+.thermo-pv { width: 100%; height: 100%; min-height: 280px; }
+.thermo-grid line { stroke: #dce4e9; stroke-width: 1; }
+.thermo-axis-label { fill: #425c72; font-size: 12px; font-weight: 700; }
+.thermo-tick { fill: #718391; font-size: 10px; }
+.thermo-current-point { filter: drop-shadow(0 2px 4px rgba(113, 67, 27, .28)); }
+.thermo-state-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.thermo-state-grid div { display: grid; gap: 3px; border: 1px solid #d6e0e6; border-radius: 8px; background: #fffdf9; padding: 8px; }
+.thermo-state-grid span { color: #6a7d8d; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; }
+.thermo-state-grid strong { color: #193957; font-size: 14px; }
+.thermo-energy { display: grid; gap: 6px; border-top: 1px solid #d5dfe6; padding-top: 9px; }
+.thermo-energy__row { display: grid; grid-template-columns: 66px 1fr 78px; align-items: center; gap: 7px; font-size: 11px; }
+.thermo-energy__row > div { position: relative; height: 9px; border-radius: 5px; background: linear-gradient(90deg, #edf1f4 49.5%, #9baab6 49.5%, #9baab6 50.5%, #edf1f4 50.5%); }
+.thermo-energy__row i { position: absolute; top: 1px; height: 7px; border-radius: 4px; }
+.thermo-energy__row strong { text-align: right; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+.thermo-energy p { margin: 1px 0 0; color: #687c8d; font-size: 10px; text-align: right; }
+.thermo-control-strip { display: flex; align-items: center; gap: 8px; border: 1px solid var(--thermo-line); border-top: 0; background: #fffdf9; padding: 8px 10px; }
+.thermo-control-strip button { border-color: #cbd7df; }
+.thermo-control-strip label { display: grid; grid-template-columns: 145px minmax(160px, 1fr) 44px; align-items: center; gap: 8px; flex: 1; color: #516a7e; font-size: 12px; font-weight: 650; }
+.thermo-control-strip input { width: 100%; accent-color: #c97835; }
+.thermo-control-strip output { color: #193957; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-weight: 750; text-align: right; }
+.thermo-equation-panel { display: grid; grid-template-columns: 1fr 1.2fr; align-items: center; border: 1px solid var(--thermo-line); border-top: 0; background: #fbfaf7; }
+.thermo-equation-panel > div { min-width: 0; padding: 9px 12px; overflow-x: auto; }
+.thermo-equation-panel > div + div { border-left: 1px solid #d7e0e6; }
+.thermo-equation-panel .katex-display { margin: .25em 0; font-size: .9em; }
+.thermo-caption { margin: 0; border: 1px solid var(--thermo-line); border-top: 0; border-radius: 0 0 12px 12px; padding: 8px 11px; background: #fffdf9; color: #5c7182; font-size: 12px; line-height: 1.4; }
+.thermo-warning { margin-top: 7px; border-left: 3px solid #ca8b36; background: #fff8e9; padding: 7px 9px; color: #79561f; font-size: 12px; }
+.thermo-details { margin-top: 9px; color: #5d7385; font-size: 12px; line-height: 1.5; }
+.thermo-details summary { cursor: pointer; font-weight: 750; }
+.thermo-visual .attention-evidence summary { font-size: 13px; }
+@keyframes thermo-jitter { from { transform: translate(-3px, -2px); } to { transform: translate(var(--particle-x), 4px); } }
+@media (max-width: 820px) {
+  .thermo-toolbar { align-items: flex-start; flex-direction: column; }
+  .thermo-stage { grid-template-columns: 1fr; }
+  .thermo-piston { min-height: 480px; border-right: 0; border-bottom: 1px solid var(--thermo-line); }
+  .thermo-piston svg { min-height: 480px; }
+  .thermo-equation-panel { grid-template-columns: 1fr; }
+  .thermo-equation-panel > div + div { border-top: 1px solid #d7e0e6; border-left: 0; }
+}
+@media (max-width: 560px) {
+  .thermo-processes button { padding: 5px 7px; font-size: 11px; }
+  .thermo-control-strip label { grid-template-columns: 1fr 42px; }
+  .thermo-control-strip label span { grid-column: 1 / -1; }
+  .thermo-state-grid { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) { .thermo-particle { animation: none; } .thermo-piston-head { transition: none; } }
