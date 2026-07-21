@@ -65,13 +65,6 @@ export function PairBuddyTool({ sendEvent, nodeId, nodeLabel: _nodeLabel }: Prop
     }
   }, [studyBuddyHistory.length, streamingStudyBuddy, nodeId, intention, sendEvent])
 
-  // Clear initializing flag when history populates
-  useEffect(() => {
-    if (studyBuddyHistory.length > 0 || streamingStudyBuddy) {
-      setStudyBuddyInitializing(false)
-    }
-  }, [studyBuddyHistory.length, streamingStudyBuddy, setStudyBuddyInitializing])
-
   // Reset local ref if node changes to allow re-init on new nodes
   useEffect(() => {
     if (studyBuddyHistory.length === 0 && initializedNodeId.current !== nodeId) {
@@ -179,6 +172,7 @@ export function PairBuddyTool({ sendEvent, nodeId, nodeLabel: _nodeLabel }: Prop
       return
     }
     const historyToSend = studyBuddyHistory.map(m => ({ role: m.role, content: m.content }))
+    setStudyBuddyInitializing(true)
     sendEvent("STUDY_BUDDY_TURN", { node_id: nodeId, student_text: text, intention, feynman_mode: feynmanMode, history: historyToSend, ...selectionPayload })
   }
 
@@ -497,8 +491,8 @@ export function PairBuddyTool({ sendEvent, nodeId, nodeLabel: _nodeLabel }: Prop
           </div>
         ))}
 
-        {studyBuddyInitializing && !streamingStudyBuddy && studyBuddyHistory.length === 0 && (
-          <div style={{
+        {studyBuddyInitializing && !streamingStudyBuddy && (
+          <div data-testid="study-buddy-pending" style={{
             alignSelf: "flex-start",
             background: "#FFFFFF",
             border: "1px solid #E8E0D5",

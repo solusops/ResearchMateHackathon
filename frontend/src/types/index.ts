@@ -70,6 +70,8 @@ export interface HTML5VisualPayload {
   formula?: FormulaContent
   text_ref?: TextRefContent
   source?: "paper" | "web" | "model_knowledge"
+  trusted_template?: boolean
+  template_id?: string
 }
 
 export interface Flashcard {

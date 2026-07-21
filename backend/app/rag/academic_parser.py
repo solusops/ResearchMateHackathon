@@ -384,6 +384,10 @@ def _heading(content: str) -> tuple[int, str]:
 def _strip_markdown(content: str) -> str:
     content = _MARKDOWN_IMAGE.sub("", content or "")
     content = re.sub(r"^#{1,6}\s+", "", content.strip())
+    # PyMuPDF4LLM wraps emphasized text (title/author lines are often bolded in
+    # the source PDF) in markdown emphasis markers; leaving them in leaks
+    # literal "**"/"`" characters into titles shown to the user.
+    content = re.sub(r"[*_`]+", "", content)
     return normalize_evidence_text(content)
 
 

@@ -3,9 +3,18 @@ from __future__ import annotations
 import json
 import os
 import time
-from typing import Any, Literal
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+from app.schemas.commit_adaptation import CommitAdaptationReview
+
+if TYPE_CHECKING:
+    from app.agents.cerebras_client import CerebrasClient
 
 _DEFAULT_ROOT = os.path.expanduser("~/.studybuddy/agent_control")
+_COMMIT_REVIEWER_SKILL_PATH = (
+    Path(__file__).resolve().parents[1] / "memory_skills" / "research-memory-reviewer" / "SKILL.md"
+)
 
 ProfileScope = Literal["student", "project"]
 ProfileSource = Literal["manual", "inferred"]
@@ -33,9 +42,10 @@ def _profile_record() -> dict[str, Any]:
 
 
 class AgentControlService:
-    def __init__(self, root: str | None = None) -> None:
+    def __init__(self, root: str | None = None, client: "CerebrasClient | None" = None) -> None:
         self.root = root or _DEFAULT_ROOT
         os.makedirs(self.root, exist_ok=True)
+        self._client = client
 
     def _path(self, project_id: str) -> str:
         safe = (project_id or "global").replace("/", "_").replace("\\", "_").replace("..", "_")
@@ -154,21 +164,56 @@ class AgentControlService:
     def compose_for_agent(self, project_id: str, agent_id: str) -> str:
         return self.preview(project_id, agent_id=agent_id)["composed_prompt"]
 
-    def evolve_from_commit(self, project_id: str, session_summary: str, topic: str = "") -> dict[str, Any]:
-        summary = session_summary.strip()
-        if not summary:
-            return self.record_evolution(project_id, "persona_update", "No new session signal was available.", {"topic": topic})
-        project_text = f"This project currently emphasizes {topic}. Recent session signal: {summary[:800]}".strip()
-        self.update_profile(project_id, "project", project_text, source="inferred")
-        self.update_skill(
-            project_id,
-            "tutor",
-            "Adapt to the latest project session signal while preserving any manual student preferences.",
-            source="inferred",
+    def get_effective_text(self, *, project_id: str, agent_id: str) -> str:
+        state = self._load(project_id)
+        skill = state["skills"].get(
+            agent_id, _profile_record() | {"default_text": DEFAULT_AGENT_SKILLS.get(agent_id, "")},
         )
-        return self.record_evolution(
-            project_id,
-            "persona_update",
-            "Persona engine updated from the latest Commit.",
-            {"topic": topic, "summary_excerpt": summary[:300]},
+        return self._effective(skill)
+
+    def get_inferred_text(self, project_id: str) -> str:
+        return self._load(project_id)["project"].get("inferred_text", "")
+
+    def get_manual_text(self, project_id: str) -> str:
+        return self._load(project_id)["project"].get("manual_text", "")
+
+    def set_inferred_text(self, project_id: str, text: str) -> dict[str, Any]:
+        return self.update_profile(project_id, "project", text, source="inferred")
+
+    async def review_commit_with_llm(
+        self, *, project_id: str, interactions_text: str, current_profile: str,
+        current_persona: str, manual_persona: str,
+    ) -> CommitAdaptationReview:
+        del project_id  # not yet part of the prompt; kept for a future per-project rubric override
+        rubric = (
+            _COMMIT_REVIEWER_SKILL_PATH.read_text(encoding="utf-8")
+            if _COMMIT_REVIEWER_SKILL_PATH.exists() else
+            "Review recent student interactions and propose memory/persona updates."
         )
+        messages = [
+            {"role": "system", "content": rubric},
+            {
+                "role": "user",
+                "content": (
+                    f"STUDENT-AUTHORED INTERACTIONS SINCE LAST REVIEW:\n{interactions_text}\n\n"
+                    f"CURRENT DURABLE STUDENT PROFILE (Cognee):\n{current_profile}\n\n"
+                    f"CURRENT INFERRED PERSONA TEXT:\n{current_persona or 'None yet.'}\n\n"
+                    f"MANUAL PERSONA OVERRIDES (must not be contradicted):\n{manual_persona or 'None.'}\n\n"
+                    "Propose memory candidates with exact interaction quotes as evidence, and rewrite the "
+                    "complete inferred persona text (not a diff)."
+                ),
+            },
+        ]
+        client = self._client
+        if client is None:
+            from app.agents.cerebras_client import CerebrasClient
+
+            client = CerebrasClient()
+        return client.structured_complete(messages, CommitAdaptationReview)
+
+    # evolve_from_commit() was retired: it was a non-LLM string template
+    # (truncate the Evaluator's session_summary into the tutor skill slot)
+    # superseded by review_commit_with_llm() + run_commit_adaptation(),
+    # which actually reasons about accepted memory candidates rather than
+    # blindly excerpting text. See
+    # docs/commit-memory-adaptation-architecture.md.

@@ -35,6 +35,16 @@ import { PaperClarificationBlock } from "./PaperClarificationBlock"
 
 const AUTO_READ_KEY = "researchmate_auto_read_voice_replies"
 
+// Total character count across the active chat's messages at which we warn the student
+// that the conversation is getting long. This is what feeds the growing per-turn WS
+// payload (ChatTool sends the whole history on every turn) and what gets re-serialized
+// into localStorage on every message (interactionStore.ts's updateChatSession) -> left
+// unbounded, both eventually blow their respective ceilings (see the CHAT_COMPACT
+// websocket event and MAX_PERSISTED_CHAT_SESSIONS in interactionStore.ts).
+const CHAT_COMPACT_WARN_CHARS = 50000
+// Once dismissed, don't nag again until the conversation grows by this much more.
+const CHAT_COMPACT_SNOOZE_CHARS = 20000
+
 function newMessageId(): string {
   return globalThis.crypto?.randomUUID?.() ?? `msg_${Date.now()}_${Math.random().toString(16).slice(2)}`
 }
@@ -84,6 +94,15 @@ const SLASH_TEXT: Record<ChatCommandId, string> = {
 
 function shuffle<T>(arr: T[]): T[] {
   return [...arr].sort(() => Math.random() - 0.5)
+}
+
+function papersReplyText(papers: ScholarPaper[]): string {
+  if (!papers.length) return "I couldn't find a paper that satisfies all verified constraints."
+  if (papers.length > 1) return ""
+  const paper = papers[0]
+  const authors = paper.authors ? ` by ${paper.authors}` : ""
+  const year = paper.year ? ` (${paper.year})` : ""
+  return `Here's **${paper.title}**${authors}${year}.`
 }
 
 const toolButtonStyle: React.CSSProperties = {
@@ -608,6 +627,8 @@ export function ChatTool({ sendEvent, nodeId }: Props) {
   )
   const [ttsSelection, setTtsSelection] = useState<TTSVoiceSelection>({ model_id: "pocket-tts", voice_id: "anshuman-normal-custom" })
   const { controller: speech, snapshot: speechState } = useTTSPlayback(sendEvent)
+  const [compacting, setCompacting] = useState(false)
+  const [compactSnoozedAtChars, setCompactSnoozedAtChars] = useState(0)
 
   const appendDictation = (text: string) => {
     const transcript = text.trim()
@@ -625,6 +646,11 @@ export function ChatTool({ sendEvent, nodeId }: Props) {
   const hasContext = !!selectionText || !!selectionImageBase64
   const hasComposerContext = hasContext
   const chatRate = useTokenRate(streamingChat, !!streamingChat)
+  const chatHistoryChars = useMemo(
+    () => chatHistory.reduce((sum, msg) => sum + msg.content.length, 0),
+    [chatHistory]
+  )
+  const showCompactBanner = chatHistoryChars > CHAT_COMPACT_WARN_CHARS && chatHistoryChars > compactSnoozedAtChars && !streamingChat
   const commandQuery = chatDraft.trimStart()
   const commandMenuOpen = commandQuery.startsWith("/")
   const filteredCommands = commandMenuOpen
@@ -971,7 +997,12 @@ export function ChatTool({ sendEvent, nodeId }: Props) {
       const res = await fetch("/chat/recommend", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ project_id: projectId, query: querySeed ?? "", project_context_enabled: projectContextEnabled }),
+        body: JSON.stringify({
+          project_id: projectId,
+          query: querySeed ?? "",
+          project_context_enabled: projectContextEnabled,
+          selection_text: selectionText || undefined,
+        }),
       })
       if (!res.ok) throw new Error("Failed to fetch paper recommendations.")
       const payload = await res.json() as PaperRecommendationResponse
@@ -985,7 +1016,7 @@ export function ChatTool({ sendEvent, nodeId }: Props) {
       }
       addChatMessage({
         role: "assistant",
-        content: payload.papers.length ? "" : "I couldn't find a paper that satisfies all verified constraints.",
+        content: papersReplyText(payload.papers),
         toolBlock: payload.papers.length ? {
           type: "paper_recommendations",
           papers: payload.papers,
@@ -1015,7 +1046,7 @@ export function ChatTool({ sendEvent, nodeId }: Props) {
       const response = await fetch("/chat/recommend/clarify", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ project_id: projectId, clarification_token: token, answer }),
+        body: JSON.stringify({ project_id: projectId, clarification_token: token, answer, selection_text: selectionText || undefined }),
       })
       const body = await response.json().catch(() => null) as PaperRecommendationResponse | { detail?: string } | null
       if (!response.ok || !body || !("kind" in body) || body.kind !== "recommendations") {
@@ -1024,7 +1055,7 @@ export function ChatTool({ sendEvent, nodeId }: Props) {
       markClarification({ loading: false })
       addChatMessage({
         role: "assistant",
-        content: body.papers.length ? "" : "I couldn't find a paper that satisfies all verified constraints.",
+        content: papersReplyText(body.papers),
         toolBlock: body.papers.length ? { type: "paper_recommendations", papers: body.papers, assumptions: body.assumptions, coverage: body.coverage } : undefined,
       })
     } catch (error) {
@@ -1123,6 +1154,39 @@ export function ChatTool({ sendEvent, nodeId }: Props) {
     sendEvent("WIKI_DEEPDIVE_REQUEST", { selection_text: topic, intention, target: "chat" })
   }
 
+  const startNewChat = () => {
+    setActiveChatSession(null)
+    setChatHistory([])
+    setCompactSnoozedAtChars(0)
+  }
+
+  const compactContext = () => {
+    setCompacting(true)
+    sendEvent("CHAT_COMPACT", {
+      message_id: newMessageId(),
+      history: chatHistory.map((msg) => ({ role: msg.role, content: msg.content })),
+    })
+  }
+
+  // Backend distills the current history into a short brief, then we drop the verbatim
+  // messages and start a fresh session seeded with just that brief -> going forward,
+  // updateChatSession only ever re-serializes the small new session, not the original.
+  useEffect(() => {
+    const onCompacted = (e: Event) => {
+      const detail = (e as CustomEvent).detail as { summary?: string }
+      setCompacting(false)
+      setActiveChatSession(null)
+      setCompactSnoozedAtChars(0)
+      setChatHistory(detail?.summary ? [{
+        id: newMessageId(),
+        role: "system",
+        content: `Context compacted from the earlier conversation:\n\n${detail.summary}`,
+      }] : [])
+    }
+    window.addEventListener("chat-compacted", onCompacted)
+    return () => window.removeEventListener("chat-compacted", onCompacted)
+  }, [setActiveChatSession, setChatHistory])
+
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", gap: 0 }}>
       {/* Top Bar for History */}
@@ -1130,8 +1194,7 @@ export function ChatTool({ sendEvent, nodeId }: Props) {
           <div style={{ display: "flex", gap: 8 }}>
             <button
               onClick={() => {
-                setActiveChatSession(null);
-                setChatHistory([]);
+                startNewChat()
                 setHistoryOpen(false);
               }}
               style={{
@@ -1210,6 +1273,25 @@ export function ChatTool({ sendEvent, nodeId }: Props) {
         )}
         {chatHistory.map((msg, i) => {
           const messageId = msg.id ?? `legacy_${i}`
+          if (msg.role === "system") {
+            return (
+              <div
+                key={messageId}
+                style={{
+                  alignSelf: "center",
+                  color: "#8A6519",
+                  fontSize: 12.5,
+                  fontStyle: "italic",
+                  fontFamily: "system-ui, sans-serif",
+                  textAlign: "center",
+                  maxWidth: "90%",
+                  padding: "6px 4px",
+                }}
+              >
+                {msg.content}
+              </div>
+            )
+          }
           const activeSpeech = msg.role === "assistant" && speechState.messageId === messageId && speechState.status !== "idle"
           const visualizationRequestId = msg.toolBlock?.type === "visualization" ? msg.toolBlock.requestId : ""
           return (
@@ -1401,6 +1483,39 @@ export function ChatTool({ sendEvent, nodeId }: Props) {
         )}
         <div ref={bottomRef} />
       </div>
+
+      {(showCompactBanner || compacting) && (
+        <div style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 10,
+          padding: "8px 12px",
+          borderTop: "1px solid #E8E0D5",
+          background: "#FEF9F0",
+          flexShrink: 0,
+        }}>
+          <span style={{ color: "#8A6519", fontSize: 12.5, fontFamily: "system-ui, sans-serif" }}>
+            {compacting ? "Compacting the conversation…" : "This conversation is getting long."}
+          </span>
+          {!compacting && (
+            <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
+              <button
+                onClick={() => setCompactSnoozedAtChars(chatHistoryChars + CHAT_COMPACT_SNOOZE_CHARS)}
+                style={{ background: "none", border: "none", color: "#8A6519", cursor: "pointer", fontSize: 12, padding: "4px 6px" }}
+              >
+                Not now
+              </button>
+              <button onClick={startNewChat} style={{ ...toolButtonStyle, background: "#FFFFFF", color: "#1A3557", border: "1px solid #1A3557", padding: "5px 10px" }}>
+                New chat
+              </button>
+              <button onClick={compactContext} style={{ ...toolButtonStyle, padding: "5px 10px" }}>
+                Compact context
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Input area -> context chip sits above the textarea, inside the input block */}
       <div style={{ borderTop: "1px solid #E8E0D5", flexShrink: 0 }}>

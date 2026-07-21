@@ -505,7 +505,13 @@ class CitationGraphService:
 
     @classmethod
     def _extract_authors(cls, text: str, title: str) -> str:
-        lines = [cls._clean_line(line) for line in cls._before_references(text).splitlines()]
+        # PyMuPDF4LLM emits markdown emphasis (``**bold**``) around headings and
+        # author lines. Strip it before matching so a heading like "**Abstract**"
+        # still hits the stop condition below instead of being read as an author.
+        lines = [
+            cls._strip_markdown_marks(cls._clean_line(line))
+            for line in cls._before_references(text).splitlines()
+        ]
         lines = [line for line in lines if line]
         if not title:
             return ""
@@ -523,7 +529,16 @@ class CitationGraphService:
                 break
             if lower.startswith(("paper:", "section:", "element:", "file:")):
                 continue
-            if "@" in line or lower.startswith(("http", "www.")):
+            if "@" in line:
+                # Many single-column ML papers (OpenAI/Google Brain house style)
+                # pack "Name Affiliation email" onto one line with no separator.
+                # Recovering at least the leading name keeps the byline from
+                # going empty just because it shares a line with an address.
+                name_prefix = cls._name_prefix_before_affiliation(line)
+                if name_prefix:
+                    author_lines.append(name_prefix)
+                continue
+            if lower.startswith(("http", "www.")):
                 continue
             if sum(ch.isalpha() for ch in line) < 4:
                 continue
@@ -533,8 +548,44 @@ class CitationGraphService:
         return ", ".join(author_lines)[:300]
 
     @staticmethod
-    def _extract_abstract(text: str) -> str:
-        match = _ABSTRACT_RE.search(text)
+    def _name_prefix_before_affiliation(line: str) -> str:
+        """Recover a leading person name from a combined "Name Affiliation email" line.
+
+        Institution tokens are trimmed from the front by looking for the first
+        word that reads as an acronym/brand (ALL-CAPS, or an internal capital
+        like "OpenAI") rather than a personal name. What remains is kept only
+        if it still looks like a short single name (2-4 words); anything
+        longer is more likely several authors' names run together with no
+        separator, which this heuristic can't safely split.
+        """
+        prefix = line.split("@", 1)[0].strip()
+        name_tokens: list[str] = []
+        for token in prefix.split():
+            word = token.strip(".,")
+            if not word.isalpha() or word.isupper() or word[1:] != word[1:].lower():
+                break
+            name_tokens.append(word)
+        return " ".join(name_tokens) if 2 <= len(name_tokens) <= 4 else ""
+
+    @staticmethod
+    def _strip_markdown_marks(line: str) -> str:
+        # PyMuPDF4LLM also emits raw HTML for superscript footnote markers
+        # (``<sup>...</sup>``) and a leading ``>`` for the footnote text itself
+        # (affiliation lines keyed to those markers). Both need to go before a
+        # line is judged as an author candidate, or the leftover markup trips
+        # false positives (or false negatives) in the checks around this.
+        line = re.sub(r"<[^>]*>", "", line)
+        line = re.sub(r"^>\s*", "", line)
+        return re.sub(r"[*`#_]", "", line).strip()
+
+    @classmethod
+    def _extract_abstract(cls, text: str) -> str:
+        # Same markdown-emphasis problem as `_extract_authors`: the "Introduction"
+        # boundary this regex looks for is itself a markdown heading (e.g.
+        # "**1 Introduction**"), so the section markers must be stripped first or
+        # the lookahead never matches and the whole abstract capture fails.
+        cleaned = "\n".join(cls._strip_markdown_marks(line) for line in text.splitlines())
+        match = _ABSTRACT_RE.search(cleaned)
         if not match:
             return ""
         abstract = re.sub(r"\s+", " ", match.group(1)).strip()

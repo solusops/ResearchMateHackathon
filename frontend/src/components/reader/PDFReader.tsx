@@ -258,7 +258,7 @@ export function PDFReader({ fileUrl, concepts, onPageTextReady, onConceptClick, 
                 />
                 <HighlightLayer
                   pageNumber={pgNum}
-                  pageRef={{ current: pageRefs.current.get(pgNum) ?? null }}
+                  pageEl={pageRefs.current.get(pgNum) ?? null}
                 />
                 <RegionLayer
                   pageNumber={pgNum}

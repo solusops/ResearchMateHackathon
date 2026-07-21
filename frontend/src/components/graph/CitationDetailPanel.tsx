@@ -59,6 +59,7 @@ const cardStyle: CSSProperties = {
 }
 
 const UNAVAILABLE_PDF_MESSAGE = "No downloadable open-access PDF found."
+const AUTHOR_DISPLAY_LIMIT = 8
 type ActionState = "idle" | "downloading" | "recovery_required" | PaperAcquisitionStatus
 
 function candidateKey(reference: ExternalCitationReference): string {
@@ -126,24 +127,32 @@ export function CitationDetailPanel({
     const action = actions[candidateId]
     const added = action?.state === "added" || action?.state === "already_present"
     const busy = action?.state === "downloading"
+    const failed = action?.state === "failed" || action?.state === "recovery_required"
     const disabled = !projectId || !candidateId || !available || busy || added || action?.state === "unavailable"
-    const label = busy ? "Downloading…" : added ? "Added" : "Download"
+    const label = busy ? "Downloading…" : added ? "Added" : failed ? "Retry" : "Download"
     return (
-      <button
-        type="button"
-        disabled={disabled}
-        title={!available ? UNAVAILABLE_PDF_MESSAGE : undefined}
-        onClick={(event) => void download(candidateId, event)}
-        style={{
-          ...chipStyle,
-          border: "none",
-          background: added ? "#416A55" : disabled ? "#E5E7EB" : "#1A3557",
-          color: disabled && !added ? "#9CA3AF" : "#FFFFFF",
-          cursor: disabled ? "not-allowed" : "pointer",
-        }}
-      >
-        <ArrowDown size={13} /> {label}
-      </button>
+      <span style={{ display: "inline-flex", flexDirection: "column", alignItems: "flex-start", gap: 4 }}>
+        <button
+          type="button"
+          disabled={disabled}
+          title={!available ? UNAVAILABLE_PDF_MESSAGE : undefined}
+          onClick={(event) => void download(candidateId, event)}
+          style={{
+            ...chipStyle,
+            border: "none",
+            background: added ? "#416A55" : disabled ? "#E5E7EB" : "#1A3557",
+            color: disabled && !added ? "#9CA3AF" : "#FFFFFF",
+            cursor: disabled ? "not-allowed" : "pointer",
+          }}
+        >
+          <ArrowDown size={13} /> {label}
+        </button>
+        {/* Without this, a failed/unavailable download silently reverted the
+            button to its idle label with no indication anything went wrong. */}
+        {(failed || action?.state === "unavailable") && action?.message && (
+          <span style={{ fontSize: 11, color: "#B91C1C", maxWidth: 220 }}>{action.message}</span>
+        )}
+      </span>
     )
   }
 
@@ -174,7 +183,7 @@ export function CitationDetailPanel({
           </h3>
           {authorDetails.length > 0 ? (
             <div style={{ display: "flex", flexWrap: "wrap", gap: "2px 5px", marginTop: 6, lineHeight: 1.45 }}>
-              {authorDetails.map((author, index) => (
+              {authorDetails.slice(0, AUTHOR_DISPLAY_LIMIT).map((author, index, shown) => (
                 <button
                   key={`${author.name}-${index}`}
                   type="button"
@@ -182,12 +191,28 @@ export function CitationDetailPanel({
                   onClick={() => externalCandidateId && onExploreAuthor(externalCandidateId, index)}
                   style={{ border: 0, padding: 0, background: "transparent", color: externalCandidateId ? "#1A3557" : "#1A1A2E", fontSize: 13, cursor: externalCandidateId ? "pointer" : "default", textDecoration: externalCandidateId ? "underline" : "none", textUnderlineOffset: 2 }}
                 >
-                  {author.name}{index < authorDetails.length - 1 ? "," : ""}
+                  {author.name}{index < shown.length - 1 ? "," : ""}
                 </button>
               ))}
+              {authorDetails.length > AUTHOR_DISPLAY_LIMIT && (
+                <span style={{ fontSize: 13, color: "#6B7280" }}>+{authorDetails.length - AUTHOR_DISPLAY_LIMIT} more</span>
+              )}
             </div>
           ) : node.authors ? (
-            <div style={{ color: "#1A1A2E", fontSize: 13, marginTop: 6, lineHeight: 1.45 }}>{node.authors}</div>
+            <div
+              style={{
+                color: "#1A1A2E",
+                fontSize: 13,
+                marginTop: 6,
+                lineHeight: 1.45,
+                display: "-webkit-box",
+                WebkitLineClamp: 2,
+                WebkitBoxOrient: "vertical",
+                overflow: "hidden",
+              }}
+            >
+              {node.authors}
+            </div>
           ) : null}
           {yearVenueLine && <div style={{ color: "#6B7280", fontSize: 13, marginTop: 5 }}>{yearVenueLine}</div>}
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 10 }}>

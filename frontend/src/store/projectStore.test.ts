@@ -18,3 +18,22 @@ describe("project context preference", () => {
     expect(useProjectStore.getState().projectContextEnabled).toBe(false)
   })
 })
+
+describe("Pair Buddy pending state", () => {
+  beforeEach(() => {
+    useProjectStore.getState().reset()
+    useProjectStore.getState().setStudyBuddyInitializing(true)
+  })
+
+  it("clears pending state when the first response token arrives", () => {
+    useProjectStore.getState().appendStudyBuddyToken("Hello")
+
+    expect(useProjectStore.getState().studyBuddyInitializing).toBe(false)
+  })
+
+  it("clears pending state when the response completes", () => {
+    useProjectStore.getState().commitStudyBuddyResponse()
+
+    expect(useProjectStore.getState().studyBuddyInitializing).toBe(false)
+  })
+})

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { BrowserVADMonitor, type BrowserVADSnapshot } from "../lib/browserVad"
+import { API_BASE } from "../lib/apiBase"
 
 export type VoiceTarget = "chat" | "buddy" | "paper_question" | "note" | "search"
 export type VoiceState = "idle" | "recording" | "transcribing" | "preview" | "error"
@@ -53,10 +54,6 @@ interface PreparedAudio {
 const SILENCE_RMS_THRESHOLD = 0.018
 const AUDIO_BASE64_CHUNK_CHARS = 512 * 1024
 const BROWSER_VAD_ENABLED = import.meta.env.VITE_BROWSER_VAD_ENABLED !== "false"
-const _API_URL = import.meta.env.VITE_API_URL as string | undefined
-const API_BASE = window.location.protocol === "file:"
-  ? "http://127.0.0.1:8765"
-  : _API_URL ?? window.location.origin
 
 function requestId(): string {
   return `voice_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`

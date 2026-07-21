@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable
@@ -14,6 +15,7 @@ from app.agents.nucleic_visual_agent import NucleicVisualAgent
 from app.agents.net_research_agent import NetResearchAgent, SubQuery
 from app.agents.visual_lesson_agent import VisualLessonAgent, VisualizationIntentDecision
 from app.agents.wiki_agent import WikiAgent
+from app.agents.d3.engine import D3Engine, D3MetricClarificationError
 from app.schemas.visual_lesson import (
     ArrayAlgorithmPayload,
     ArrayAlgorithmSpec,
@@ -74,6 +76,22 @@ from app.services.visual_lesson_store import VisualLessonStore
 logger = logging.getLogger(__name__)
 ProgressCallback = Callable[[str, str], Awaitable[None]]
 NUCLEIC_PLANNER_DEADLINE_SECONDS = 12.0
+_GENERIC_CHART_TERMS = (
+    "plot", "chart", "graph", "compare", "comparison", "performance", "results",
+    "difference", "differences", "distribution", "trend", "metric", "metrics",
+    "numbers", "vs.", "versus", "table",
+)
+
+_D3_TRANSFORM_TERMS = (
+    "chart", "graph", "plot", "table", "pie", "donut", "doughnut", "bar",
+    "histogram", "scatter", "line", "area", "heatmap", "treemap", "sankey",
+    "convert", "transform", "compare", "comparison",
+)
+
+
+def _requests_d3_transform(prompt: str) -> bool:
+    lowered = prompt.lower()
+    return any(re.search(rf"\b{re.escape(term)}\b", lowered) for term in _D3_TRANSFORM_TERMS)
 
 
 class VisualLessonService:
@@ -131,8 +149,10 @@ class VisualLessonService:
         self.composition_compiler = CompositionCompiler()
         self.composition_validator = CompositionValidator()
         self.answer_composer = VisualAnswerComposer()
+        self.d3_engine = D3Engine()
         self._visual_intents: dict[str, VisualizationIntentDecision] = {}
         self._pending_clarifications: dict[str, tuple[float, dict[str, str]]] = {}
+        self._pending_clarification_context: dict[str, VisualizationRequest] = {}
         self.capability_handlers = {
             "attention": self.generate_attention,
             "protein": self.generate_protein,
@@ -149,6 +169,39 @@ class VisualLessonService:
         if callback:
             await callback(stage, message)
 
+    @staticmethod
+    def _selection_context(request: VisualizationRequest) -> str:
+        """Combine the explicit selection with its surrounding context (e.g. a region's
+        extracted markdown table lands in surrounding_context, not selection_text)."""
+        snippet_text = "\n\n".join(snippet.text for snippet in request.selection_snippets if snippet.text)
+        return "\n\n".join(part for part in (request.selection_text, snippet_text, request.surrounding_context) if part)
+
+    def _d3_metric_clarification(
+        self, request: VisualizationRequest, metrics: list[str]
+    ) -> VisualizationReadyPayload:
+        token = secrets.token_urlsafe(24)
+        choices = {
+            f"metric_{index}": f"{request.prompt.rstrip()} using the {metric} metric"
+            for index, metric in enumerate(metrics)
+        }
+        self._pending_clarifications[token] = (time.time() + 600, choices)
+        self._pending_clarification_context[token] = request
+        resolution = VisualizationClarificationPayload(
+            resolution_token=token,
+            prompt=request.prompt,
+            question="Which metric from the selected source should the visualization use?",
+            reason="Several columns are equally plausible, so choosing one would change the meaning of the chart.",
+            candidates=[VisualizationClarificationCandidate(
+                candidate_id=f"metric_{index}", label=metric, description=f"Visualize the selected rows using {metric}."
+            ) for index, metric in enumerate(metrics)],
+        )
+        return VisualizationReadyPayload(
+            request_id=request.request_id,
+            topic=request.prompt,
+            result_kind="clarification_required",
+            resolution=resolution,
+        )
+
     def prepare_request(self, request: VisualizationRequest) -> VisualizationRequest:
         pending = self._pending_clarifications.get(request.resolution_token)
         if pending is None:
@@ -161,20 +214,32 @@ class VisualLessonService:
         if not resolved_prompt:
             raise ValueError("The selected visualization interpretation is invalid")
         self._pending_clarifications.pop(request.resolution_token, None)
-        return request.model_copy(update={
+        original = self._pending_clarification_context.pop(request.resolution_token, None)
+        update: dict[str, Any] = {
             "prompt": resolved_prompt,
             "resolution_token": "",
             "resolution_candidate_id": "",
-        })
+        }
+        if original is not None:
+            update.update({
+                "selection_text": original.selection_text,
+                "surrounding_context": original.surrounding_context,
+                "selection_snippets": original.selection_snippets,
+                "selection_image_base64": original.selection_image_base64,
+                "active_document_ids": original.active_document_ids,
+                "project_context_enabled": original.project_context_enabled,
+            })
+        return request.model_copy(update=update)
 
     async def route(self, request: VisualizationRequest) -> Literal["attention", "protein", "nucleic_acid", "molecular", "thermodynamics", "differential_equation", "graph_algorithm", "array_algorithm", "composition", "clarification"]:
         loop = asyncio.get_running_loop()
-        capability = await loop.run_in_executor(None, self.agent.route, request.prompt, request.selection_text)
+        context_text = self._selection_context(request)
+        capability = await loop.run_in_executor(None, self.agent.route, request.prompt, context_text)
         if capability != "legacy" and not (
             capability == "composition" and not self.composition_compiler.supports(request.prompt)
         ):
             return capability
-        intent = await loop.run_in_executor(None, self.agent.resolve_visual_intent, request.prompt)
+        intent = await loop.run_in_executor(None, self.agent.resolve_visual_intent, request.prompt, context_text)
         self._visual_intents[request.request_id] = intent
         logger.info(
             "Visualization intent request=%s specificity=%s requirements=%d options=%d",
@@ -186,10 +251,13 @@ class VisualLessonService:
         return "clarification" if intent.specificity == "ambiguous" else "composition"
 
     def generate_clarification(self, request: VisualizationRequest) -> VisualizationReadyPayload:
-        intent = self._visual_intents.get(request.request_id) or self.agent.resolve_visual_intent(request.prompt)
+        intent = self._visual_intents.get(request.request_id) or self.agent.resolve_visual_intent(
+            request.prompt, self._selection_context(request)
+        )
         token = secrets.token_urlsafe(24)
         choices = {option.option_id: option.resolved_prompt for option in intent.ambiguity_options}
         self._pending_clarifications[token] = (time.time() + 600, choices)
+        self._pending_clarification_context[token] = request
         resolution = VisualizationClarificationPayload(
             resolution_token=token,
             prompt=request.prompt,
@@ -775,13 +843,64 @@ class VisualLessonService:
         loop = asyncio.get_running_loop()
         started = time.perf_counter()
         planner_warnings: list[str] = []
-        if self.composition_compiler.supports(request.prompt):
-            payload = await loop.run_in_executor(None, self.composition_compiler.build, project_id, request.prompt)
-            logger.info("Composition pipeline request=%s deterministic=true agent_calls=0 compile_ms=%.1f", request.request_id, (time.perf_counter()-started)*1000)
+        context_text = self._selection_context(request)
+        selected_source = bool(context_text or request.selection_image_base64)
+        wants_d3_transform = selected_source and _requests_d3_transform(request.prompt)
+        if wants_d3_transform:
+            await self._progress(progress, "grounding_chart", "Selecting a chart and transcribing the selected data")
+            chunks = [{"source": "selected source", "text": context_text}] if context_text else []
+            try:
+                visual, answer_markdown = await loop.run_in_executor(
+                    None,
+                    self.d3_engine.transform_selected,
+                    request.prompt,
+                    chunks,
+                    request.familiarity,
+                    request.selection_image_base64,
+                )
+            except D3MetricClarificationError as exc:
+                logger.info(
+                    "D3 selected transform request=%s requires_metric_clarification candidates=%s",
+                    request.request_id,
+                    exc.metrics,
+                )
+                return self._d3_metric_clarification(request, exc.metrics)
+            logger.info(
+                "Composition boundary request=%s selected_transform=true template=%s elapsed_ms=%.1f",
+                request.request_id,
+                visual.template_id,
+                (time.perf_counter() - started) * 1000,
+            )
+            return VisualizationReadyPayload(
+                request_id=request.request_id,
+                topic=request.prompt,
+                result_kind="legacy",
+                visual=visual.model_dump(mode="json"),
+                answer_markdown=answer_markdown,
+            )
+        deterministic_chart_request = self.composition_compiler.supports(request.prompt)
+        wants_grounded_chart = bool(context_text or request.selection_image_base64) and (
+            deterministic_chart_request
+            or any(term in request.prompt.lower() for term in _GENERIC_CHART_TERMS)
+        )
+        extracted = None
+        if wants_grounded_chart:
+            await self._progress(progress, "grounding_chart", "Reading the dataset from your selected context")
+            extracted = await loop.run_in_executor(
+                None, self.agent.extract_chart_dataset, request.prompt, context_text, request.selection_image_base64
+            )
+            if not (extracted.has_data and extracted.rows):
+                extracted = None
+        if deterministic_chart_request or extracted is not None:
+            payload = await loop.run_in_executor(None, self.composition_compiler.build, project_id, request.prompt, extracted)
+            logger.info(
+                "Composition pipeline request=%s deterministic=true grounded=%s agent_calls=%d compile_ms=%.1f",
+                request.request_id, extracted is not None, 1 if wants_grounded_chart else 0, (time.perf_counter()-started)*1000,
+            )
         else:
             intent = self._visual_intents.pop(request.request_id, None)
             if intent is None:
-                intent = await loop.run_in_executor(None, self.agent.resolve_visual_intent, request.prompt)
+                intent = await loop.run_in_executor(None, self.agent.resolve_visual_intent, request.prompt, context_text)
             if intent.specificity == "ambiguous" and intent.ambiguity_options:
                 raise ValueError("This visualization request requires clarification before compilation")
             await self._progress(progress, "planning", "Composing coordinated visual facets")

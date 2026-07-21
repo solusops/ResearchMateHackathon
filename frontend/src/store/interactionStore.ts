@@ -107,6 +107,12 @@ const initialChatSessions = savedChatSessions ? JSON.parse(savedChatSessions) : 
 const savedStudyBuddySessions = localStorage.getItem("studybuddy_sb_sessions")
 const initialStudyBuddySessions = savedStudyBuddySessions ? JSON.parse(savedStudyBuddySessions) : []
 
+// Every past chat session is persisted in full and never expires on its own -> without a
+// cap, years of "+ New Chat" clicks eventually fill the origin's localStorage quota on
+// their own, independent of any single conversation's length (see CHAT_COMPACT_WARN_CHARS
+// in ChatTool.tsx for the per-conversation side of this).
+const MAX_PERSISTED_CHAT_SESSIONS = 20
+
 function safeSetJSON(key: string, value: unknown) {
   try {
     localStorage.setItem(key, JSON.stringify(value))
@@ -215,7 +221,7 @@ export const useInteractionStore = create<InteractionStore>((set) => ({
   setActiveChatSession: (id) => set({ activeChatSessionId: id }),
   addChatSession: (session) =>
     set((s) => {
-      const next = [...s.chatSessions, persistedChatSession(session)]
+      const next = [...s.chatSessions, persistedChatSession(session)].slice(-MAX_PERSISTED_CHAT_SESSIONS)
       safeSetJSON("studybuddy_chat_sessions", next)
       return { chatSessions: next }
     }),

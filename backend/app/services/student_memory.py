@@ -48,14 +48,6 @@ RESEARCH_MEMORY_REVIEWER_SKILL = (
     / "research-memory-reviewer"
     / "SKILL.md"
 )
-_PROMOTION_REJECTION_REASONS = frozenset({
-    "assistant_only_claim",
-    "empty_statement",
-    "invalid_evidence_identity",
-    "requires_cross_project_recurrence",
-    "wrong_destination",
-})
-
 logger = logging.getLogger(__name__)
 
 
@@ -100,14 +92,6 @@ def _recall_policy(*, cache_only: bool, bypass_cache: bool) -> str:
     return "cache_then_live"
 
 
-def _bounded_rejection_reasons(reasons: dict[str, int]) -> list[str]:
-    """Keep exported promotion diagnostics finite and content-free."""
-
-    return sorted(
-        reason
-        for reason, count in reasons.items()
-        if reason in _PROMOTION_REJECTION_REASONS and count > 0
-    )
 
 
 def _safe_project_id(project_id: str) -> str:
@@ -421,57 +405,12 @@ class StudentMemoryService:
         self._record_memory_operation(project_id, "pending_stage", True, metadata={"kind": kind, "pending_count": len(items)})
         return True
 
-    def _is_durable_pending_memory(self, item: dict[str, Any]) -> bool:
-        text = str(item.get("text") or "").lower()
-        kind = str(item.get("kind") or "")
-        if kind == "profile":
-            return any(term in text for term in ("preferred", "prefers", "preference", "learning style", "name is", "call me", "durable learner"))
-        if kind == "snapshot":
-            return False
-        durable_terms = (
-            "evidence:",
-            "misconception",
-            "confused",
-            "struggles",
-            "recurring",
-            "confirmed",
-            "feynman-mode gap",
-            "open question",
-            "saved note",
-            "pinned",
-            "manual",
-        )
-        return any(term in text for term in durable_terms)
-
-    async def promote_pending_memory(self, project_id: str) -> dict[str, int]:
-        items = self.list_pending_memory(project_id)
-        promoted = 0
-        discarded = 0
-        kept: list[dict[str, Any]] = []
-        for item in items:
-            if not self._is_durable_pending_memory(item):
-                discarded += 1
-                continue
-            dataset = str(item.get("dataset") or PROFILE_DATASET)
-            if dataset != PROFILE_DATASET:
-                # Old prototype project-Cognee rows are intentionally discarded.
-                discarded += 1
-                continue
-            session_id = str(item.get("session_id") or project_id)
-            ok = await self._remember(
-                dataset=dataset,
-                session_id=session_id,
-                text=str(item.get("text") or ""),
-                ensure=(self.ensure_profile_dataset if dataset == PROFILE_DATASET else lambda dataset=dataset: self._ensure_dataset(dataset, f"Project memory dataset initialized for {project_id}.")),
-                temporal=str(item.get("kind") or "") != "snapshot",
-            )
-            if ok:
-                promoted += 1
-            else:
-                kept.append(item)
-        self._write_pending_memory(project_id, kept)
-        self._record_memory_operation(project_id, "pending_promote", True, metadata={"promoted": promoted, "discarded": discarded, "kept": len(kept)})
-        return {"promoted": promoted, "discarded": discarded, "kept": len(kept)}
+    # _is_durable_pending_memory() / promote_pending_memory() were retired:
+    # they duplicated MemoryPromotionGate's policy with an independent
+    # keyword-heuristic gate, bypassing the authoritative one entirely, and
+    # had zero production callers (confirmed by repo-wide grep during
+    # design review). The Commit adaptation reviewer supersedes their role.
+    # See docs/commit-memory-adaptation-architecture.md.
 
     async def stage_project_observation(
         self,
@@ -613,21 +552,20 @@ class StudentMemoryService:
         text: str,
         *,
         kind: str = "learner_preference",
-        attribution: str = "explicit_or_observed_student_signal",
-        confidence: float = 0.85,
-        supporting_project_refs: Sequence[str] | None = None,
+        attribution: str,
+        confidence: float,
+        interaction_ids: list[str] | None = None,
+        evidence_ids: list[str] | None = None,
     ) -> bool:
+        """Persist an already-approved student-memory observation.
+
+        Promotion policy (explicitness, cross-project recurrence, confidence
+        thresholds) must be evaluated by MemoryPromotionGate before this
+        method is called. This method only serializes and writes -- it has
+        no policy of its own. See
+        docs/commit-memory-adaptation-architecture.md.
+        """
         if not text:
-            return False
-        project_refs = sorted(set(supporting_project_refs or ([project_id] if project_id else [])))
-        explicit = attribution.startswith("explicit_")
-        if not explicit and (len(project_refs) < 2 or confidence < 0.75):
-            self._record_memory_operation(
-                project_id,
-                "reject_profile_candidate",
-                True,
-                metadata={"kind": kind, "reason": "requires_cross_project_recurrence"},
-            )
             return False
         statement = " ".join(text.strip().split())[:1000]
         fingerprint = hashlib.sha256(f"{kind}\0{statement.casefold()}".encode("utf-8")).hexdigest()
@@ -638,12 +576,8 @@ class StudentMemoryService:
             "statement": statement,
             "attribution": attribution,
             "confidence": max(0.0, min(1.0, float(confidence))),
-            "origin_project_ref": hashlib.sha256(project_id.encode("utf-8")).hexdigest()[:16]
-            if project_id else "",
-            "supporting_project_refs": [
-                hashlib.sha256(item.encode("utf-8")).hexdigest()[:16]
-                for item in project_refs
-            ],
+            "interaction_ids": list(interaction_ids or []),
+            "evidence_ids": list(evidence_ids or []),
             "observed_at": time.time(),
         }
         self._activity(project_id, "profile_memory_stage", "Profile memory is being staged", status="running")
@@ -667,6 +601,20 @@ class StudentMemoryService:
         self._record_memory_operation(project_id, "write_profile", ok, "" if ok else "Profile memory staging failed")
         self._activity(project_id, "profile_memory_stage", "Profile memory staged" if ok else "Profile memory staging failed", status="ok" if ok else "warning")
         return ok
+
+    async def stage_promoted_candidate(self, candidate: "MemoryCandidate") -> bool:
+        """Persist a MemoryCandidate that MemoryPromotionGate has already approved."""
+        if candidate.destination != "student":
+            raise ValueError(f"Expected destination='student', got {candidate.destination!r}")
+        return await self.stage_profile_observation(
+            candidate.project_id,
+            candidate.statement,
+            kind=candidate.kind,
+            attribution=candidate.attribution,
+            confidence=candidate.confidence,
+            interaction_ids=candidate.interaction_ids,
+            evidence_ids=candidate.evidence_ids,
+        )
 
     async def stage_project_snapshot(self, project_id: str, payload_json: str) -> bool:
         del payload_json
@@ -721,111 +669,14 @@ class StudentMemoryService:
                 )
             return False
 
-    async def push_session(
-        self,
-        project_id: str,
-        topic: str,
-        journal: List[JournalEntry],
-        assessments: List["NodeAssessment"],
-        session_summary: str = "",
-    ) -> None:
-        with observe_operation("memory.push", subsystem="memory", consumer="student_memory") as op:
-            project_ok = await self.stage_project_observation(
-                project_id,
-                topic,
-                assessments,
-                session_summary,
-                journal_entries=journal,
-            )
-            profile_signals = self._profile_signal_from_session(topic, assessments, session_summary)
-            gate = MemoryPromotionGate()
-            profile_results: list[bool] = []
-            promoted_count = 0
-            rejection_reasons: dict[str, int] = {}
-            promoted_signals: list[tuple[str, tuple[str, ...]]] = []
-            with observe_stage(
-                op,
-                "memory_promotion",
-                subsystem="memory",
-                consumer="student_memory",
-            ) as promotion_stage:
-                for signal in profile_signals:
-                    candidate = MemoryCandidate(
-                        candidate_id=make_candidate_id(
-                            "student", project_id, "recurring_learning_signal", signal
-                        ),
-                        destination="student",
-                        project_id=project_id,
-                        kind="recurring_learning_signal",
-                        statement=signal,
-                        attribution="idea_observer_profile_proposal",
-                        confidence=0.8,
-                    )
-                    decision = gate.evaluate_student(candidate)
-                    if not decision.promote:
-                        rejection_reasons[decision.reason] = rejection_reasons.get(decision.reason, 0) + 1
-                        continue
-                    promoted_signals.append((signal, decision.supporting_projects))
-                promoted_count = len(promoted_signals)
-                # The promotion stage owns both the decision gate and the
-                # actual Cognee profile write I/O. Its duration therefore
-                # describes real promotion cost rather than CPU-only gating.
-                for signal, supporting_projects in promoted_signals:
-                    profile_results.append(await self.stage_profile_observation(
-                        project_id,
-                        signal,
-                        kind="recurring_learning_signal",
-                        attribution="idea_observer_profile_proposal",
-                        confidence=0.8,
-                        supporting_project_refs=supporting_projects,
-                    ))
-                if profile_results and not all(profile_results):
-                    promotion_stage.mark_terminal("degraded")
-            profile_ok = all(profile_results) if profile_results else True
-            op.add_count("project_candidate_count", len(assessments or []))
-            op.add_count(
-                "project_candidates_with_source_evidence",
-                sum(1 for item in assessments or [] if getattr(item, "source_evidence_ids", None)),
-            )
-            op.add_count("student_candidate_count", len(profile_signals))
-            op.add_count("student_candidate_rejected_count", len(profile_signals) - promoted_count)
-            op.add_count("student_candidate_promoted_count", promoted_count)
-            op.set(
-                "student_candidate_rejection_reasons",
-                _bounded_rejection_reasons(rejection_reasons),
-            )
-            op.set("project_memory.backend", "chroma")
-            op.set("student_memory.backend", "cognee")
-            op.set("project_ok", project_ok)
-            op.set("profile_ok", profile_ok)
-            op.set(
-                "memory_liveness",
-                "alive" if project_ok and profile_ok else "degraded",
-            )
-            if not project_ok or not profile_ok:
-                op.mark_terminal("degraded")
-            if not project_ok:
-                logger.warning("Project memory staging failed for %s", project_id)
-            if not profile_ok:
-                logger.warning("Profile memory staging failed for %s", project_id)
-
-    def _profile_signal_from_session(
-        self,
-        topic: str,
-        assessments: List["NodeAssessment"],
-        session_summary: str = "",
-    ) -> list[str]:
-        signals: list[str] = []
-        for assessment in assessments or []:
-            observation = str(getattr(assessment, "observation", "") or "")
-            lowered = observation.lower()
-            if any(term in lowered for term in ("prefers", "likes", "dislikes", "confused", "struggles", "style", "asks for")):
-                signals.append(observation[:500])
-        durable_terms = ("prefers", "likes", "dislikes", "confused", "struggles", "style", "asks for")
-        for sentence in re.split(r"(?<=[.!?])\s+", session_summary or ""):
-            if any(term in sentence.casefold() for term in durable_terms):
-                signals.append(sentence[:500])
-        return list(dict.fromkeys(signals))[:5]
+    # push_session()/_profile_signal_from_session() were retired: they
+    # duplicated the Commit adaptation reviewer's role with a keyword-
+    # heuristic extractor, and had zero remaining production callers once
+    # run_commit_adaptation() replaced _push_and_flush_memory() at both
+    # call sites (COMMIT_PROJECT, CLOSE_PROJECT). Running both would also
+    # have split cross-project recurrence evidence across two differently-
+    # phrased extractions of the same underlying fact. See
+    # docs/commit-memory-adaptation-architecture.md.
 
     async def flush_project(
         self,
@@ -1131,14 +982,24 @@ class StudentMemoryService:
     async def record_style_feedback(self, project_id: str, text: str) -> dict[str, bool]:
         if not text:
             return {"profile_memory": False}
-        ok = await self.stage_profile_observation(
-            project_id,
-            f"Student style preference: {text}",
+        statement = f"Student style preference: {text}"
+        candidate = MemoryCandidate(
+            candidate_id=make_candidate_id("student", project_id, "style_preference", statement),
+            destination="student",
+            project_id=project_id,
             kind="style_preference",
-            attribution="explicit_student_feedback",
+            statement=statement,
+            attribution="explicit_student",
             confidence=1.0,
+            interaction_ids=[],
+            evidence_ids=[],
         )
-        self.record_temporal_event(project_id, "style_feedback", f"Student style preference: {text}")
+        decision = MemoryPromotionGate().evaluate_student(candidate)
+        if not decision.promote:
+            self.record_temporal_event(project_id, "style_feedback_rejected", statement)
+            return {"profile_memory": False}
+        ok = await self.stage_promoted_candidate(candidate)
+        self.record_temporal_event(project_id, "style_feedback", statement)
         return {"profile_memory": ok}
 
     async def query_global_curriculum_connections(self, term: str) -> str:

@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from app.agents.cerebras_client import CerebrasClient
 from app.services.agent_control import AgentControlService
 from app.services.citation_graph import CitationGraph, CitationGraphNode
+from app.services.literature_contract import LiteratureRequest, build_deterministic_contract
 from app.services.recommendation_clarification import (
     ClarificationChoice,
     RecommendationClarification,
@@ -25,7 +26,14 @@ from app.services.recommendation_clarification import (
     RecommendationOutcome,
     RecommendationResult,
 )
-from app.services.scholar_service import fetch_anchor_neighborhood, fetch_top_papers
+from app.services.scholar_service import (
+    fetch_anchor_neighborhood,
+    fetch_author_works,
+    fetch_ranked_papers,
+    fetch_top_papers,
+    resolve_author,
+    resolve_paper_by_title,
+)
 from app.services.student_memory import StudentMemoryService
 from app.services.verified_paper_discovery import VerifiedPaperDiscoveryService
 
@@ -62,6 +70,10 @@ class _DiscoveryPlan(BaseModel):
     selection_mode: SelectionMode = "top_overall"
     clarification_attempted: bool = False
     assumptions: list[str] = Field(default_factory=list)
+    single_paper_lookup: bool = Field(
+        default=False,
+        description="Student named exactly one paper and wants that paper, not a discovery list.",
+    )
 
 
 class RecommendationService:
@@ -73,26 +85,47 @@ class RecommendationService:
     """
 
     _query_cache_lock = threading.Lock()
+    _SINGLE_PAPER_RE = re.compile(
+        r"\b(?:i\s+want|i\s+need|i'?d\s+like|get\s+me|find\s+me|find|give\s+me|show\s+me|"
+        r"look\s+up|download|fetch|pull\s+up|grab)\s+(?:the\s+)?paper\s+"
+        r"(?:called\s+|titled\s+|named\s+|on\s+)?[\"“]?(.+?)[\"”]?"
+        r"(?:\s*[.?!]|\s*,\s*(?:also|and)\b|$)",
+        re.I,
+    )
+    _THIS_PAPER_RE = re.compile(
+        r"\b(?:i\s+want|i\s+need|i'?d\s+like|need|want|get\s+me|find\s+me|give\s+me|show\s+me|"
+        r"look\s+up|download|fetch|pull\s+up|grab|add|save|keep)\s+(?:the\s+)?(?:this|that)\s+"
+        r"(?:paper|one|article|work)\b",
+        re.I,
+    )
 
     def __init__(
         self,
         fetcher=fetch_top_papers,
         anchor_fetcher=fetch_anchor_neighborhood,
+        title_resolver=resolve_paper_by_title,
         memory: StudentMemoryService | None = None,
         agent_control: AgentControlService | None = None,
         client: CerebrasClient | None = None,
         root: str | None = None,
         clarification_store: RecommendationClarificationStore | None = None,
         verified_discovery: VerifiedPaperDiscoveryService | None = None,
+        author_resolver=resolve_author,
+        author_fetcher=fetch_author_works,
+        ranked_fetcher=fetch_ranked_papers,
     ) -> None:
         self.fetcher = fetcher
         self.anchor_fetcher = anchor_fetcher
+        self.title_resolver = title_resolver
         self.memory = memory or StudentMemoryService()
         self.agent_control = agent_control or AgentControlService()
         self.client = client
         self.root = root or _DEFAULT_ROOT
         self.clarification_store = clarification_store or RecommendationClarificationStore()
         self.verified_discovery = verified_discovery or VerifiedPaperDiscoveryService()
+        self.author_resolver = author_resolver
+        self.author_fetcher = author_fetcher
+        self.ranked_fetcher = ranked_fetcher
         os.makedirs(self.root, exist_ok=True)
 
     def _path(self, project_id: str) -> str:
@@ -111,6 +144,7 @@ class RecommendationService:
         use_project_context: bool,
         n: int,
         contract: Mapping[str, Any] | None = None,
+        selection_text: str | None = None,
     ) -> str:
         graph_identity = [
             (node.id, node.title or node.label, node.cited_by)
@@ -125,6 +159,7 @@ class RecommendationService:
             "graph_identity": graph_identity,
             "graph_labels": graph_labels if use_project_context else [],
             "contract": dict(contract or {}),
+            "selection_text": " ".join((selection_text or "").casefold().split()),
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
@@ -222,11 +257,58 @@ class RecommendationService:
         citation_graph: CitationGraph,
         graph_labels: list[str],
         use_project_context: bool = True,
+        selection_text: str | None = None,
     ) -> RecommendationOutcome:
-        """Resolve deterministic ambiguity before any memory, LLM, or provider call."""
+        """Plan and execute one bounded literature operation."""
         graph_terms = self._citation_terms(citation_graph) if use_project_context else []
+        literature = self._literature_plan(query, selection_text=selection_text)
+        literature_cache_key = self._query_cache_key(
+            query, citation_graph, graph_labels, use_project_context, literature.result_limit,
+            contract=literature.model_dump(mode="json"), selection_text=selection_text,
+        )
+        if literature.operation in {"author_works", "ranked_papers"}:
+            cached = self._cached_query(project_id, literature_cache_key)
+            if cached is not None:
+                return self._completed_literature_outcome(cached, literature)
+        if literature.operation == "author_works" and literature.author_names:
+            resolution = await self.author_resolver(literature.author_names[0])
+            if resolution.status == "ambiguous" and not literature.clarification_attempted:
+                choices = [
+                    ClarificationChoice(
+                        id=f"author_{index + 1}",
+                        label=(f"{candidate.name} — {candidate.works_count} works, "
+                               f"{candidate.cited_by_count:,} citations"),
+                        resolved_values={"author_id": candidate.openalex_id},
+                    )
+                    for index, candidate in enumerate(resolution.candidates[:3])
+                ]
+                pending = self.clarification_store.create(
+                    project_id=project_id,
+                    query=query,
+                    project_context_enabled=use_project_context,
+                    plan=literature.model_dump(mode="json"),
+                    question_key="author_identity",
+                    choices=choices,
+                )
+                return RecommendationClarification(
+                    clarification_token=pending.token,
+                    question=f"Which {literature.author_names[0]} did you mean?",
+                    choices=choices,
+                    expires_at=self.clarification_store.expires_at_datetime(pending),
+                )
+            if resolution.status == "resolved" and resolution.candidates:
+                return await self._execute_author_request(
+                    project_id, literature, resolution.candidates[0].openalex_id, cache_key=literature_cache_key
+                )
+            return self._completed_literature_outcome(
+                [], literature,
+                message=f'I could not resolve an OpenAlex author identity for "{literature.author_names[0]}".',
+            )
+        if literature.operation == "ranked_papers" and not literature.topics and not literature.paper_anchors:
+            return await self._execute_ranked_request(project_id, literature, cache_key=literature_cache_key)
         preflight = self._heuristic_plan(query, graph_terms, graph_labels)
-        preflight = self._apply_deterministic_contract(preflight, query)
+        preflight = self._apply_deterministic_contract(preflight, query, selection_text=selection_text)
+        preflight = self._apply_literature_contract(preflight, literature)
         clarification = self._material_clarification(query, preflight)
         if clarification is not None:
             question_key, question, choices = clarification
@@ -252,6 +334,7 @@ class RecommendationService:
             n=preflight.result_limit,
             use_project_context=use_project_context,
             plan_overrides=self._contract_overrides(preflight),
+            selection_text=selection_text,
         )
         return self._completed_outcome(papers, plan)
 
@@ -263,8 +346,28 @@ class RecommendationService:
         answer: str,
         citation_graph: CitationGraph,
         graph_labels: list[str],
+        selection_text: str | None = None,
     ) -> RecommendationResult:
         pending = self.clarification_store.consume(project_id=project_id, token=token)
+        if pending.question_key == "author_identity":
+            request = LiteratureRequest.model_validate(pending.plan)
+            selected = next((choice for choice in pending.choices if choice.id == answer), None)
+            if selected is None:
+                folded = answer.casefold().strip()
+                selected = next((choice for choice in pending.choices if choice.label.casefold() == folded), None)
+            if selected is None:
+                selected = pending.choices[0]
+                request.assumptions.append(
+                    "The author clarification did not match a listed identity; used the strongest provider match."
+                )
+            request.clarification_attempted = True
+            cache_key = self._query_cache_key(
+                pending.query, citation_graph, graph_labels, pending.project_context_enabled,
+                request.result_limit, contract=request.model_dump(mode="json"), selection_text=selection_text,
+            )
+            return await self._execute_author_request(
+                project_id, request, str(selected.resolved_values.get("author_id") or ""), cache_key=cache_key
+            )
         stored = _DiscoveryPlan.model_validate(pending.plan)
         resolved = self._resolve_clarification_answer(stored, pending.choices, answer)
         resolved.clarification_attempted = True
@@ -274,10 +377,143 @@ class RecommendationService:
             citation_graph,
             graph_labels,
             n=resolved.result_limit,
+            selection_text=selection_text,
             use_project_context=pending.project_context_enabled,
             plan_overrides=self._contract_overrides(resolved),
         )
         return self._completed_outcome(papers, final_plan)
+
+    def _literature_plan(self, query: str, *, selection_text: str | None = None) -> LiteratureRequest:
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Map the request to one typed scholarly-literature operation. Author names belong only in "
+                    "author_names, never topics. Paper anchors are explicitly named papers or identifiers only. "
+                    "cites_seed means returned papers cite the seed; cited_by_seed means the seed cites returned "
+                    "papers. Extract explicit counts, years, ranking, topics, and compact provider queries."
+                ),
+            },
+            {"role": "user", "content": f"Paper request: {query}\nSelected PDF context: {selection_text or '(none)'}"},
+        ]
+        try:
+            planned = (self.client or CerebrasClient()).structured_complete(messages, LiteratureRequest)
+            if not isinstance(planned, LiteratureRequest):
+                planned = LiteratureRequest.model_validate(planned)
+        except Exception:
+            planned = LiteratureRequest()
+        return build_deterministic_contract(query, planned, selection_text=selection_text)
+
+    async def _execute_author_request(
+        self,
+        project_id: str,
+        request: LiteratureRequest,
+        author_id: str,
+        *,
+        cache_key: str | None = None,
+    ) -> RecommendationResult:
+        papers = await self.author_fetcher(
+            author_id,
+            n=request.result_limit,
+            year_start=request.year_start,
+            year_end=request.year_end,
+            ranking=request.ranking,
+        )
+        decorated = self._decorate_literature_papers(
+            papers, request,
+            reason=(
+                f"Verified work by {request.author_names[0]}, ordered by "
+                f"{'publication date' if request.ranking == 'publication_date' else 'citation count'}."
+            ),
+            basis="Student request, OpenAlex author identity",
+        )
+        self._save_recommendations(project_id, decorated)
+        if cache_key:
+            self._cache_query(project_id, cache_key, decorated)
+        return self._completed_literature_outcome(decorated, request)
+
+    async def _execute_ranked_request(
+        self,
+        project_id: str,
+        request: LiteratureRequest,
+        *,
+        cache_key: str | None = None,
+    ) -> RecommendationResult:
+        papers = await self.ranked_fetcher(
+            n=request.result_limit,
+            year_start=request.year_start,
+            year_end=request.year_end,
+            ranking=request.ranking,
+        )
+        decorated = self._decorate_literature_papers(
+            papers, request,
+            reason="Provider-ranked paper ordered by verified citation count.",
+            basis="Student request, OpenAlex work ranking",
+        )
+        self._save_recommendations(project_id, decorated)
+        if cache_key:
+            self._cache_query(project_id, cache_key, decorated)
+        return self._completed_literature_outcome(decorated, request)
+
+    @staticmethod
+    def _decorate_literature_papers(
+        papers: list[dict[str, Any]],
+        request: LiteratureRequest,
+        *,
+        reason: str,
+        basis: str,
+    ) -> list[dict[str, Any]]:
+        decorated: list[dict[str, Any]] = []
+        for paper in papers[:request.result_limit]:
+            item = dict(paper)
+            item.update({
+                "recommendation_id": uuid.uuid4().hex,
+                "why_recommended": reason,
+                "based_on": basis,
+            })
+            decorated.append(item)
+        return decorated
+
+    @staticmethod
+    def _completed_literature_outcome(
+        papers: list[dict[str, Any]],
+        request: LiteratureRequest,
+        *,
+        message: str | None = None,
+    ) -> RecommendationResult:
+        returned = min(len(papers), request.result_limit)
+        complete = returned >= request.result_limit
+        return RecommendationResult(
+            papers=papers[:request.result_limit],
+            assumptions=request.assumptions,
+            coverage=RecommendationCoverage(
+                requested=request.result_limit,
+                returned=returned,
+                complete=complete,
+                message=message if message is not None else (
+                    None if complete else f"Found {returned} of {request.result_limit} verified papers."
+                ),
+            ),
+        )
+
+    @staticmethod
+    def _apply_literature_contract(plan: _DiscoveryPlan, request: LiteratureRequest) -> _DiscoveryPlan:
+        if request.paper_anchors:
+            plan.seed_titles = request.paper_anchors[:3]
+        if request.author_names:
+            plan.topics = request.author_names[:3]
+        elif request.topics:
+            plan.topics = request.topics[:3]
+        if request.search_queries:
+            plan.search_queries = request.search_queries[:4]
+        plan.result_limit = request.result_limit
+        plan.citation_constraint = request.citation_direction
+        plan.year_start = request.year_start
+        plan.year_end = request.year_end
+        plan.year_mode = "fixed_range" if request.year_start is not None or request.year_end is not None else plan.year_mode
+        plan.selection_mode = request.selection_mode
+        plan.assumptions = list(dict.fromkeys([*plan.assumptions, *request.assumptions]))
+        return plan
 
     @staticmethod
     def _completed_outcome(papers: list[dict[str, Any]], plan: _DiscoveryPlan) -> RecommendationResult:
@@ -300,6 +536,9 @@ class RecommendationService:
     @staticmethod
     def _contract_overrides(plan: _DiscoveryPlan) -> dict[str, Any]:
         return {
+            "seed_titles": plan.seed_titles,
+            "topics": plan.topics,
+            "search_queries": plan.search_queries,
             "result_limit": plan.result_limit,
             "citation_constraint": plan.citation_constraint,
             "year_mode": plan.year_mode,
@@ -309,8 +548,18 @@ class RecommendationService:
         }
 
     @classmethod
-    def _apply_deterministic_contract(cls, plan: _DiscoveryPlan, query: str) -> _DiscoveryPlan:
-        plan.result_limit = cls._requested_result_limit(query)
+    def _apply_deterministic_contract(
+        cls, plan: _DiscoveryPlan, query: str, *, selection_text: str | None = None,
+    ) -> _DiscoveryPlan:
+        single_paper_seed = cls._single_paper_seed(query) or cls._context_paper_seed(query, selection_text)
+        explicit_limit = cls._explicit_result_limit(query)
+        plan.single_paper_lookup = bool(single_paper_seed) and explicit_limit is None
+        if single_paper_seed:
+            others = [seed for seed in plan.seed_titles if seed.casefold() != single_paper_seed.casefold()]
+            plan.seed_titles = cls._clean_list([single_paper_seed, *others], 3)
+            if plan.single_paper_lookup:
+                plan.intent = "similar"
+        plan.result_limit = explicit_limit if explicit_limit is not None else (1 if plan.single_paper_lookup else 5)
         plan.citation_constraint = cls._citation_constraint(query, plan.seed_titles)
         if "hot_by_year" in plan.modes or re.search(r"\b(?:their|publication) year\b", query, re.I):
             plan.year_mode = "within_publication_year"
@@ -325,7 +574,7 @@ class RecommendationService:
         return plan
 
     @staticmethod
-    def _requested_result_limit(query: str, default: int = 5) -> int:
+    def _explicit_result_limit(query: str) -> int | None:
         words = {
             "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
             "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
@@ -345,7 +594,49 @@ class RecommendationService:
             value = int(raw) if raw.isdigit() else words.get(raw)
             if value is not None:
                 return max(1, min(50, value))
-        return default
+        return None
+
+    @classmethod
+    def _requested_result_limit(cls, query: str, default: int = 5) -> int:
+        explicit = cls._explicit_result_limit(query)
+        return explicit if explicit is not None else default
+
+    @classmethod
+    def _single_paper_seed(cls, query: str) -> str | None:
+        """Detect "I want the paper X" / "get me the paper X" phrasing naming exactly one paper.
+
+        Distinct from the broader adjacent-seed regex in `_heuristic_plan` (building on/similar
+        to/cites), which implies a *discovery list around* a seed rather than a request for that
+        one paper itself.
+        """
+        text = " ".join(query.split()).strip()
+        if not text:
+            return None
+        match = cls._SINGLE_PAPER_RE.search(text)
+        if not match:
+            return None
+        title = match.group(1).strip(" .,!?\"'“”")
+        if len(cls._tokens(title)) < 3:
+            return None
+        return title
+
+    @classmethod
+    def _context_paper_seed(cls, query: str, selection_text: str | None) -> str | None:
+        """Resolve "this paper"/"that paper" back to the student's highlighted selection.
+
+        Selection context (a highlighted paper title/passage in the reader) is otherwise
+        invisible to the recommendation pipeline -> without this, "need this paper" silently
+        falls back to generic project-graph topics instead of the paper the student is
+        pointing at.
+        """
+        text = " ".join(query.split()).strip()
+        selection = " ".join((selection_text or "").split()).strip()
+        if not text or not selection or not cls._THIS_PAPER_RE.search(text):
+            return None
+        title = selection[:300]
+        if len(cls._tokens(title)) < 3:
+            return None
+        return title
 
     @staticmethod
     def _citation_constraint(query: str, seed_titles: list[str]) -> CitationConstraint:
@@ -423,10 +714,11 @@ class RecommendationService:
         n: int = 5,
         use_project_context: bool = True,
         plan_overrides: Mapping[str, Any] | None = None,
+        selection_text: str | None = None,
     ) -> tuple[list[dict[str, Any]], _DiscoveryPlan]:
         graph_terms = self._citation_terms(citation_graph) if use_project_context else []
         preflight = self._apply_deterministic_contract(
-            self._heuristic_plan(query, graph_terms, graph_labels), query
+            self._heuristic_plan(query, graph_terms, graph_labels), query, selection_text=selection_text
         )
         for key, value in (plan_overrides or {}).items():
             if hasattr(preflight, key):
@@ -438,6 +730,7 @@ class RecommendationService:
             use_project_context,
             preflight.result_limit,
             contract=self._contract_overrides(preflight),
+            selection_text=selection_text,
         )
         cached = self._cached_query(project_id, cache_key)
         if cached is not None:
@@ -451,12 +744,20 @@ class RecommendationService:
             memory_context=memory_context,
             profile_context=profile_context,
         )
-        plan = self._apply_deterministic_contract(plan, query)
+        plan = self._apply_deterministic_contract(plan, query, selection_text=selection_text)
         for key, value in (plan_overrides or {}).items():
             if hasattr(plan, key):
                 setattr(plan, key, value)
         searches = self._bounded_searches(plan, query, graph_terms, graph_labels)
-        if plan.citation_constraint != "none" and not plan.seed_titles:
+        resolved_single_paper = (
+            await self._safe_resolve(plan.seed_titles[0])
+            if plan.single_paper_lookup and plan.seed_titles
+            else None
+        )
+        if resolved_single_paper is not None:
+            batches = [[resolved_single_paper]]
+            batch_labels = [f"Direct match: {plan.seed_titles[0]}"]
+        elif plan.citation_constraint != "none" and not plan.seed_titles:
             batches = []
             batch_labels = ["Citation constraint could not be verified without a resolved seed paper"]
         elif plan.citation_constraint != "none" and plan.seed_titles:
@@ -475,6 +776,12 @@ class RecommendationService:
                 f"Verified OpenAlex {plan.citation_constraint}: {discovered.seed.title}"
             ]
         else:
+            if plan.single_paper_lookup:
+                plan.single_paper_lookup = False
+                plan.assumptions.append(
+                    f'Could not confidently match "{plan.seed_titles[0]}" to one paper on OpenAlex '
+                    "-> showing the closest matches for that title instead."
+                )
             seed_neighborhood_only = bool(plan.seed_titles) and plan.intent == "similar" and not any(
                 mode in plan.modes
                 for mode in ("intersection", "foundational", "recent", "relevant_by_year", "hot_by_year", "hot_domain")
@@ -591,6 +898,12 @@ class RecommendationService:
                 return []
         except Exception:
             return []
+
+    async def _safe_resolve(self, title: str) -> dict[str, Any] | None:
+        try:
+            return await self.title_resolver(title)
+        except Exception:
+            return None
 
     def _discovery_plan(
         self,
@@ -960,7 +1273,9 @@ class RecommendationService:
         anchor_text = " and ".join(anchors[:2]) or "the project topic"
         citations = max(0, int(paper.get("cited_by") or 0))
         year = paper.get("year")
-        if "hot_by_year" in plan.modes and "hot_domain" in plan.modes:
+        if plan.single_paper_lookup:
+            lead = "The exact paper you asked for"
+        elif "hot_by_year" in plan.modes and "hot_domain" in plan.modes:
             lead = f"One of the most influential matches for {anchor_text} in {year}"
         elif "hot_domain" in plan.modes:
             lead = f"A highly cited, domain-relevant match for {anchor_text}"

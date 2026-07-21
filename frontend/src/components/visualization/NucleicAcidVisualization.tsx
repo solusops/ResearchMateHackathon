@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react"
 import type { NucleicAcidPayload, NucleicFeature, ProteinViewSpec } from "../../types"
+import { API_BASE } from "../../lib/apiBase"
 import { EvidenceDrawer } from "./EvidenceDrawer"
 import { MolstarProteinViewer } from "./MolstarProteinViewer"
 import { NucleicComparison } from "./NucleicComparison"
@@ -30,7 +31,7 @@ export function NucleicAcidVisualization({ payload, projectId, lessonId }: Props
   const firstForm = compiled.forms[0]
   const chemistryMolecule = spec.molecule === "rna" ? "rna" : "dna"
   const assetUrl = spec.structure
-    ? `http://127.0.0.1:8765/api/visual-lessons/${encodeURIComponent(projectId)}/${encodeURIComponent(lessonId)}/assets/${encodeURIComponent(spec.structure.coordinate_asset_id)}`
+    ? `${API_BASE}/api/visual-lessons/${encodeURIComponent(projectId)}/${encodeURIComponent(lessonId)}/assets/${encodeURIComponent(spec.structure.coordinate_asset_id)}`
     : ""
   const availableViews = useMemo(() => {
     if (spec.structure) return ["structure"] as ViewMode[]

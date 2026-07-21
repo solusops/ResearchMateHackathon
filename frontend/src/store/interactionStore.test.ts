@@ -30,4 +30,19 @@ describe("visual lesson chat persistence", () => {
     expect(block.topic).toBe("attention")
     expect(block.lesson).toBeUndefined()
   })
+
+  it("caps persisted chat sessions so decades of '+ New Chat' clicks can't alone exhaust the quota", () => {
+    for (let i = 0; i < 25; i++) {
+      useInteractionStore.getState().addChatSession({ id: `chat-${i}`, messages: [], createdAt: i })
+    }
+
+    const sessions = useInteractionStore.getState().chatSessions
+    expect(sessions).toHaveLength(20)
+    // Oldest sessions are evicted first; the most recent one is always kept.
+    expect(sessions[0].id).toBe("chat-5")
+    expect(sessions[sessions.length - 1].id).toBe("chat-24")
+
+    const stored = JSON.parse(localStorage.getItem("studybuddy_chat_sessions") || "[]")
+    expect(stored).toHaveLength(20)
+  })
 })

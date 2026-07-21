@@ -109,7 +109,7 @@ export function VisualDispatch({ visual, nodeId, height, initialRepairCount = 0,
         nodeId={nodeId}
         animationType={runtimeVisual.animation_type}
         height={height}
-        repairAllowed={repairCount < 1}
+        repairAllowed={!runtimeVisual.trusted_template && repairCount < 1}
         onVisualRepaired={handleVisualRepaired}
       />
     </div>

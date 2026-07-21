@@ -1,7 +1,7 @@
 export type ChatCommandId = "quiz" | "flashcards" | "papers" | "visualize" | "youtube"
 
 export function parseSlashCommand(content: string): { id: ChatCommandId; topic: string } | null {
-  const match = content.trim().match(/^\/(quiz|flashcards?|papers|recommend(?:\s+papers)?|visuali[sz]e|viz|youtube|video)\b\s*(.*)$/i)
+  const match = content.trim().match(/^\/(quiz|flashcards?|papers?|recommend(?:\s+papers)?|visuali[sz]e|viz|youtube|video)\b\s*(.*)$/i)
   if (!match) return null
   const raw = match[1].toLowerCase()
   if (raw === "quiz") return { id: "quiz", topic: match[2].trim() }

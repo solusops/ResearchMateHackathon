@@ -13,6 +13,7 @@ import { ArrayAlgorithmVisualization } from "./ArrayAlgorithmVisualization"
 import { CompositionVisualization } from "./CompositionVisualization"
 import { ChatMarkdown } from "../study-tools/ChatMarkdown"
 import { VisualizationClarificationCard } from "./VisualizationClarificationCard"
+import { API_BASE } from "../../lib/apiBase"
 
 interface VisualLessonCardProps {
   projectId?: string | null
@@ -43,7 +44,7 @@ export function VisualLessonCard(props: VisualLessonCardProps) {
   useEffect(() => {
     if (lesson || props.resultKind !== "lesson" || !props.lessonId || !props.projectId) return
     const controller = new AbortController()
-    fetch(`http://127.0.0.1:8765/api/visual-lessons/${encodeURIComponent(props.projectId)}/${encodeURIComponent(props.lessonId)}`, { signal: controller.signal })
+    fetch(`${API_BASE}/api/visual-lessons/${encodeURIComponent(props.projectId)}/${encodeURIComponent(props.lessonId)}`, { signal: controller.signal })
       .then((response) => {
         if (!response.ok) throw new Error(`Lesson reload failed (${response.status})`)
         return response.json() as Promise<VisualLessonPayload>

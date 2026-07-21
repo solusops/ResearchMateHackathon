@@ -711,6 +711,19 @@ class VisualizationClarificationCandidate(BaseModel):
     description: str = ""
 
 
+class ExtractedChartRow(BaseModel):
+    label: str
+    value: float
+
+
+class ExtractedChartDataset(BaseModel):
+    has_data: bool
+    chart_family: Literal["bar", "line", "scatter", "heatmap"] = "bar"
+    x_label: str = ""
+    y_label: str = ""
+    rows: list[ExtractedChartRow] = Field(default_factory=list)
+
+
 class VisualizationClarificationPayload(BaseModel):
     resolution_token: str
     prompt: str

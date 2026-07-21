@@ -83,6 +83,10 @@ class HTML5VisualPayload(BaseModel):
     # already accepts web_results; not yet wired to a live caller). Anything else
     # is illustrative/from the model's own knowledge and must say so.
     source: Literal["paper", "web", "model_knowledge"] = "model_knowledge"
+    # App-owned registered templates are deterministic HTML and must never enter
+    # the generated-code sandbox repair loop.
+    trusted_template: bool = False
+    template_id: str = ""
 
 
 class ExternalAction(BaseModel):

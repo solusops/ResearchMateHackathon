@@ -39,6 +39,7 @@ from app.schemas.composition import (
     VisualizationIntentRecord,
     VectorFieldGeometrySpec,
 )
+from app.schemas.visual_lesson import ExtractedChartDataset
 
 
 class CompositionCompilationError(ValueError):
@@ -297,10 +298,10 @@ class CompositionCompiler:
             ParameterSpec(parameter_id="spin", label="Spin", value_type="boolean", initial_value=any(term in lowered for term in ("spin", "rotate automatically", "auto-rotate", "auto rotate")), recompute="presentation-only"),
         ]
 
-    def build(self, project_id: str, prompt: str) -> CompositionPayload:
+    def build(self, project_id: str, prompt: str, extracted: ExtractedChartDataset | None = None) -> CompositionPayload:
         lowered = prompt.lower()
-        if any(term in lowered for term in ("line chart", "scatter plot", "bar chart", "heatmap", "force graph", "force-directed", "parabola", "quadratic curve", "quadratic function")):
-            spec = self._chart(project_id, prompt)
+        if extracted is not None or any(term in lowered for term in ("line chart", "scatter plot", "bar chart", "heatmap", "force graph", "force-directed", "parabola", "quadratic curve", "quadratic function")):
+            spec = self._chart(project_id, prompt, extracted=extracted)
         elif all(re.search(rf"\b{name}\s*=", lowered) for name in ("x", "y", "z")) and any(variable in lowered for variable in ("u", "v")):
             spec = self._parametric(project_id, prompt)
         elif "=" in prompt and any(variable in lowered for variable in ("x", "y", "z")):
@@ -313,11 +314,11 @@ class CompositionCompiler:
         self.validator.validate(spec)
         return CompositionPayload(spec=spec, warnings=[])
 
-    def build_planned(self, project_id: str, prompt: str, kind: str, target: str) -> CompositionPayload:
+    def build_planned(self, project_id: str, prompt: str, kind: str, target: str, extracted: ExtractedChartDataset | None = None) -> CompositionPayload:
         if kind == "registered_geometry" and target in self.GEOMETRY_TERMS:
             spec = self._registered(project_id, prompt, target)
         elif kind == "chart" and target in {"line", "scatter", "bar", "heatmap", "force-graph"}:
-            spec = self._chart(project_id, prompt, target)
+            spec = self._chart(project_id, prompt, target, extracted=extracted)
         else:
             raise CompositionCompilationError("No registered composition operator can answer this request")
         self.validator.validate(spec)
@@ -497,32 +498,74 @@ class CompositionCompiler:
             provenance=ProvenanceSpec(interpretation="User-supplied parametric equations"),
             mathematical_properties=[MathematicalProperty(name="topology", value=None, status="unknown", caveat="No topological property is inferred from sampled parametric geometry.")], created_at=time.time(),
         )
-    def _chart(self, project_id: str, prompt: str, family_override: str = "") -> CompositionSpec:
+    @staticmethod
+    def _is_number(text: str) -> bool:
+        try:
+            float(text)
+            return True
+        except ValueError:
+            return False
+
+    def _chart(self, project_id: str, prompt: str, family_override: str = "", extracted: ExtractedChartDataset | None = None) -> CompositionSpec:
         lowered = prompt.lower()
-        family = family_override or ("force-graph" if "force" in lowered else "heatmap" if "heatmap" in lowered else "scatter" if "scatter" in lowered else "bar" if "bar" in lowered else "line")
-        pairs = [(float(a), float(b)) for a, b in re.findall(r"\(?\s*(-?\d+(?:\.\d+)?)\s*[, :]\s*(-?\d+(?:\.\d+)?)\s*\)?", prompt)][:200]
-        is_parabola = any(term in lowered for term in ("parabola", "quadratic curve", "quadratic function"))
-        illustrative = not pairs
-        pairs = pairs or ([(float(x), float(x * x)) for x in range(-5, 6)] if is_parabola else [(float(x), float(x * x)) for x in range(6)])
-        if family == "force-graph":
-            named_edges = re.findall(r"\b([A-Za-z][\w-]*)\s*(?:->|--|—|–)\s*([A-Za-z][\w-]*)\b", prompt)
-            rows = ([{"source": source, "target": target, "weight": 1.0} for source, target in named_edges]
-                    if named_edges else [{"source": f"N{int(x)}", "target": f"N{int(y)}", "weight": 1.0} for x, y in pairs])
-            illustrative = not named_edges and illustrative
-            columns = ["source", "target", "weight"]
-            encodings = [ChartEncoding(channel="source", field="source", value_type="nominal"), ChartEncoding(channel="target", field="target", value_type="nominal"), ChartEncoding(channel="weight", field="weight")]
+        keyword_family = "force-graph" if "force" in lowered else "heatmap" if "heatmap" in lowered else "scatter" if "scatter" in lowered else "bar" if "bar" in lowered else "line"
+        has_grounded_data = extracted is not None and extracted.has_data and bool(extracted.rows)
+        if family_override:
+            family = family_override
+        elif keyword_family == "force-graph":
+            # An explicit network-graph request never fits label/value rows -> keep the deterministic path.
+            family = "force-graph"
+        elif has_grounded_data:
+            # Trust the data-informed choice over a keyword guess that just defaults to "line".
+            family = extracted.chart_family
         else:
-            rows = [{"x": x, "y": y} for x, y in pairs]
+            family = keyword_family
+        is_parabola = any(term in lowered for term in ("parabola", "quadratic curve", "quadratic function"))
+        grounded_rows = extracted.rows if (has_grounded_data and family != "force-graph") else []
+        x_label, y_label = "x", "y = x²" if is_parabola else "y"
+        if grounded_rows:
+            illustrative = False
+            x_is_numeric = all(self._is_number(row.label) for row in grounded_rows)
+            rows = [{"x": float(row.label) if x_is_numeric else row.label, "y": row.value} for row in grounded_rows]
             columns = ["x", "y"]
-            encodings = [ChartEncoding(channel="x", field="x"), ChartEncoding(channel="y", field="y")]
+            encodings = [
+                ChartEncoding(channel="x", field="x", value_type="quantitative" if x_is_numeric else "nominal"),
+                ChartEncoding(channel="y", field="y"),
+            ]
+            x_label = extracted.x_label or x_label
+            y_label = extracted.y_label or y_label
+        else:
+            pairs = [(float(a), float(b)) for a, b in re.findall(r"\(?\s*(-?\d+(?:\.\d+)?)\s*[, :]\s*(-?\d+(?:\.\d+)?)\s*\)?", prompt)][:200]
+            illustrative = not pairs
+            pairs = pairs or ([(float(x), float(x * x)) for x in range(-5, 6)] if is_parabola else [(float(x), float(x * x)) for x in range(6)])
+            if family == "force-graph":
+                named_edges = re.findall(r"\b([A-Za-z][\w-]*)\s*(?:->|--|—|–)\s*([A-Za-z][\w-]*)\b", prompt)
+                rows = ([{"source": source, "target": target, "weight": 1.0} for source, target in named_edges]
+                        if named_edges else [{"source": f"N{int(x)}", "target": f"N{int(y)}", "weight": 1.0} for x, y in pairs])
+                illustrative = not named_edges and illustrative
+                columns = ["source", "target", "weight"]
+                encodings = [ChartEncoding(channel="source", field="source", value_type="nominal"), ChartEncoding(channel="target", field="target", value_type="nominal"), ChartEncoding(channel="weight", field="weight")]
+            else:
+                rows = [{"x": x, "y": y} for x, y in pairs]
+                columns = ["x", "y"]
+                encodings = [ChartEncoding(channel="x", field="x"), ChartEncoding(channel="y", field="y")]
         dataset = DatasetSpec(dataset_id="data", columns=columns, rows=rows)
-        chart = ChartSpec(chart_id="chart", family=family, dataset_id="data", encodings=encodings, x_label="x", y_label="y = x²" if is_parabola else "y", interactions=["zoom", "hover", "select-datum", "linked-selection"])
+        chart = ChartSpec(chart_id="chart", family=family, dataset_id="data", encodings=encodings, x_label=x_label, y_label=y_label, interactions=["zoom", "hover", "select-datum", "linked-selection"])
         renderer = chart_renderer_for(chart)
+        if grounded_rows:
+            answer_markdown = f"I interpreted this as a **{family.replace('-', ' ')}** rendered through the verified {renderer.title()} adapter, using the values transcribed from your selected context."
+        elif is_parabola:
+            answer_markdown = "I rendered the standard parabola **y = x²** as an interactive 2D plot."
+        else:
+            answer_markdown = f"I interpreted this as a **{family.replace('-', ' ')}** and rendered it through the verified {renderer.title()} adapter." + (" The displayed values are illustrative because no explicit dataset was supplied." if illustrative else "")
         return CompositionSpec(
-            project_id=project_id, prompt=prompt, title="Parabola" if is_parabola else f"{family.replace('-', ' ').title()}",
-            answer_markdown=("I rendered the standard parabola **y = x²** as an interactive 2D plot." if is_parabola else f"I interpreted this as a **{family.replace('-', ' ')}** and rendered it through the verified {renderer.title()} adapter.") + (" The displayed values are illustrative because no explicit dataset was supplied." if illustrative and not is_parabola else ""),
+            project_id=project_id, prompt=prompt, title="Parabola" if is_parabola and not grounded_rows else f"{family.replace('-', ' ').title()}",
+            answer_markdown=answer_markdown,
             parameters=[], datasets=[dataset], panels=[ChartPanelSpec(panel_id="chart", chart=chart, order=0)],
             assumptions=["The chart dataset is illustrative." ] if illustrative else [],
-            provenance=ProvenanceSpec(interpretation=f"Semantic chart family: {family}", operator_sources=[renderer]),
+            provenance=ProvenanceSpec(
+                interpretation=f"Semantic chart family: {family}" + (" (grounded in selected context)" if grounded_rows else ""),
+                operator_sources=[renderer],
+            ),
             assertions=[CompositionAssertion(assertion_id="dataset-shape", kind="dataset_shape", target_id="data")], created_at=time.time(),
         )

@@ -94,6 +94,32 @@ Cognee's data root is pinned to `~/.studybuddy/cognee/` (LanceDB for vectors, SQ
 
 Without Cognee, ResearchMate is a well-built single-session RAG tutor. With it, **day 10 is structurally smarter than day 1** - which is the whole point of a study *partner*.
 
+<details>
+<summary><strong>Cognee memory internals — bootstrap, write/flush, and the day-10-vs-day-1 mechanism</strong></summary>
+
+**Bootstrap** (`app/main.py` lifespan, `app/services/cognee_bootstrap.py`): Cerebras is aliased as an OpenAI-compatible LiteLLM provider (`llm_model="openai/gemma-4-31b"`, Cerebras's own base URL), `llm_instructor_mode="json_schema_mode"` is forced (Cerebras doesn't reliably support instructor's default TOOLS-mode extraction, so without this Gemma can emit markdown-fenced JSON that fails Cognee's Pydantic parse), embeddings are forced local (`fastembed`, `sentence-transformers/all-MiniLM-L6-v2`, 384-dim — Cerebras has no embeddings endpoint), and the data/system root is pinned to `~/.studybuddy/cognee/`.
+
+**Two write destinations**, both gated by `MemoryPromotionGate` (`app/services/memory_promotion.py`) so nothing becomes durable memory just because the model said it — assistant output alone can never create persistent memory:
+- **Project memory** — what you're investigating in *this* project. Project-filtered ChromaDB (`project_memory` collection), written via `stage_project_observation()`; requires evidence-backed statements.
+- **Student profile** — durable, cross-project traits. Cognee's `research_profile` dataset, written via `stage_profile_observation()` → `cognee.remember()` (cheap — writes only to Cognee's session cache, no graph rebuild yet); non-explicit signals require recurrence across ≥2 projects before promotion.
+
+**Flush**: `flush_project()` → `cognee.improve(dataset="research_profile", session_ids=[project_id])` is the expensive step that actually runs Cognee's add+cognify pipeline and commits the session cache into the permanent graph. This only runs at Commit (`COMMIT_PROJECT`), in the background, not on every turn.
+
+**Read**: `query_prior_knowledge()` (`app/services/student_memory.py`) is the single boundary every agent goes through — `cognee.recall(query_type=SearchType.GRAPH_COMPLETION | SearchType.TEMPORAL, only_context=True, ...)`, `only_context=True` skipping Cognee's own answer-synthesis since callers just want raw context. A `DatabaseNotCreatedError` / "No data found" is treated as a healthy empty state (fresh install, no Commit yet), not a failure.
+
+**Four consumers, four structural effects** — this is the actual mechanism behind "day 10 feels different from day 1":
+
+| Agent | Reads | Structural effect |
+|---|---|---|
+| Brain Agent | prior knowledge before building the tree | tags each section `new` / `review` / `scaffold`; collapses mastered ground, **inserts** scaffold nodes for revealed gaps, orders known→new |
+| Evaluator (idea-observer) | cross-session trajectory at Commit | judges ideas against history ("still conflates X as in an earlier session", "moved from what-is to why here") instead of scoring the session in isolation |
+| Tutor | per-concept memory on lesson open | adapts what a lesson leans into vs. skims, per concept, per student |
+| Graph Curator | prior context at `COMMIT_PROJECT` | filters "genuine engagement" from "passing mention" before spawning `origin="exploration"` nodes |
+
+Pull Cognee out and the Brain Agent produces an identical tree on day 1 and day 10 — memory reshapes what gets *built* and what gets *judged against*, not just prompt tone.
+
+</details>
+
 ---
 
 ## Features
@@ -209,7 +235,7 @@ cd StudyBuddy
 npm install
 # Installs root + frontend Node workspaces and runs `uv sync --directory backend`.
 
-# 4. API keys
+# 3. API keys
 cp backend/.env.example backend/.env
 # Edit backend/.env:
 #   CEREBRAS_API_KEY=csk-...       (required)
@@ -221,6 +247,19 @@ npm run dev
 ```
 
 Open **http://localhost:5173**. The "Start Studying" button activates once the backend finishes loading (~10–15s on first run while the embedding model warms up).
+
+### Sample data and a 5-minute demo
+
+No private or licensed sample paper is bundled. For the demo, use any **open-access research PDF** you are permitted to download (an arXiv paper works well). A single text-based PDF is enough; scanned PDFs without a text layer may produce weaker evidence extraction.
+
+1. Create a project such as `Attention Paper Demo` and add the PDF.
+2. Build the knowledge graph, open one concept, and select a paragraph in the reader.
+3. Ask Chat to explain the selection, then try `/quiz <topic>` or `/flashcards <topic>`.
+4. Teach the concept back in Pair Buddy/Feynman mode.
+5. Open Citation Graph. With two related uploaded papers, ResearchMate can verify and display paper-to-paper relationships.
+6. Click **Commit**, reopen the project, and continue studying to demonstrate persistent project context and learner memory.
+
+The first ingestion and first memory operation are slower because local embedding and Cognee assets initialize on demand. Net Support, YouTube Deep Dive, and paper-provider lookups require internet access and their optional keys; the core uploaded-paper workflow does not require sample data beyond the PDF itself.
 
 ---
 
@@ -359,8 +398,6 @@ Re-running the app after the first setup only requires steps 6 and 7 (re-activat
 
 ---
 
-## How to Use
-
 ## How To Use
 
 1. Open ResearchMate.
@@ -374,6 +411,34 @@ Re-running the app after the first setup only requires steps 6 and 7 (re-activat
 9. Use Pair Buddy for Socratic/Feynman-style explanation practice.
 10. Open Citation Graph to inspect paper-to-paper relationships.
 11. Commit when you want ResearchMate to write observations into memory and update the project.
+
+---
+
+## Built With GPT-5.6 And Codex
+
+**GPT-5.6 in Codex was our development partner; it is not the model serving students at runtime.** The shipped app uses Gemma 4 on Cerebras for product inference. We used GPT-5.6 through Codex to turn an evolving research-product idea into reviewed architecture, incremental implementation plans, production code, tests, and documentation inside the repository.
+
+### Where Codex accelerated the workflow
+
+- **Repository-scale orientation and audits:** Codex traced behavior across Electron, React/Zustand, FastAPI/WebSockets, SQLite/FTS5, Chroma, and Cognee, then compared the implementation with the design notes. This exposed cases where a feature was visually present but not yet load-bearing.
+- **Architecture-to-code translation:** GPT-5.6 helped break the StudyBuddy-to-ResearchMate redesign into foundation-first changes: projects before long-horizon memory, canonical evidence before retrieval features, and explicit Commit semantics before adaptation.
+- **Parallel agent and contract work:** Codex helped implement and review strict Pydantic/TypeScript boundaries, WebSocket event flows, evidence-backed memory promotion, citation/paper workflows, visual pipelines, and voice/STT benchmarking without collapsing those concerns into one agent prompt.
+- **Fast verification loops:** Codex wrote and ran focused pytest/Vitest coverage, reproduced failures, inspected dependency APIs, and kept implementation notes beside the code. The repository's test suites and architecture documents are artifacts of that loop, not post-hoc descriptions.
+- **Documentation and decision memory:** Long design sessions were consolidated into dated specs and plans under [`docs/notes/`](docs/notes/) and [`docs/superpowers/`](docs/superpowers/), allowing later work to preserve decisions and identify superseded branches instead of repeatedly rediscovering context.
+
+### Key decisions made with Codex
+
+| Decision | Why it mattered |
+|---|---|
+| Move from disposable sessions to persistent **projects** | Research is cumulative; papers, annotations, history, and memory need a durable scope. |
+| Make memory **load-bearing** | The acceptance test became: day 10 must behave differently from day 1. Project observations live in Chroma; only durable cross-project learner signals belong in Cognee. |
+| Replace numeric mastery with an **idea-observer** | Research understanding is better represented by source-cited qualitative observations and explicit `ongoing` / `completed` states than fabricated scores. |
+| Make SQLite/FTS5 canonical and Chroma the dense index | Citations can be reconstructed from stable page/bounding-box evidence rather than model prose or vector metadata. |
+| Keep external papers transient until an explicit add | Recommendations cannot silently become project truth; acquisition must be provider-verified and pass through normal ingestion. |
+| Use strict structured outputs throughout | GPT-generated components compose through validated schemas, while malformed model output fails visibly and can be retried. |
+| Surface memory degradation without blocking study | Cognee is important enough to observe, but an unavailable memory layer should not destroy the grounded reading workflow. |
+
+Codex also accelerated several high-value debugging decisions: forcing Cognee's `json_schema_mode` for reliable Gemma extraction, separating canonical paper evidence from semantic memory, making browser VAD non-destructive after unsafe trimming was observed, and narrowing Citation Graph to uploaded papers with verified edges. Human judgment set the product direction and approved trade-offs; GPT-5.6/Codex supplied rapid codebase analysis, implementation leverage, adversarial review, and repeatable verification.
 
 ---
 
@@ -486,6 +551,70 @@ flowchart TB
 │                    └────────────────────┘                       │
 └──────────────────────────────────────────────────────────────────┘
 ```
+
+</details>
+
+<details>
+<summary><strong>RAG & evidence architecture (structured-evidence v3)</strong></summary>
+
+Full detail: [`docs/architecture.md`](docs/architecture.md) (authoritative, verified against code).
+
+Three separate knowledge channels, never flattened into one blob — `ContextComposer` is the only code allowed to combine them, and it returns them as a labeled `EvidenceBundle` (`source_evidence` / `project_memory` / `student_memory` / `citations` / `diagnostics`):
+
+1. **Source evidence** — what uploaded papers and bounded regions actually say. SQLite is canonical (`EvidenceStore`, FTS5 lexical index); ChromaDB (`paper_evidence`) is a searchable dense index, never the source of truth.
+2. **Project memory** — what the student is investigating/deciding/noting inside one project. Project-filtered Chroma (`project_memory`).
+3. **Student memory** — durable cross-project personalization. Cognee's `research_profile` dataset (see the Cognee internals section above).
+
+**Ingestion**: `AcademicDocumentParser` (PyMuPDF4LLM + PyMuPDF) reconstructs reading order and section paths instead of splitting every N characters, producing three retrieval granularities — leaf evidence (paragraphs/formulas/tables/figures/captions), local windows (coherent adjacent evidence), and section cards (broad/graph-construction retrieval). Every `EvidenceUnit` gets a stable, deterministic `evidence_id` (hash of `project_id + document_id + page + bbox + element_type + normalized_content`), so re-parsing unchanged content is idempotent and graphs/memory/selections/citations can all anchor to the same durable ID.
+
+**Non-negotiable invariants** (from `docs/architecture.md`):
+- Every evidence/project-memory operation is scoped by `project_id`; the same PDF in two projects produces different evidence IDs.
+- Citations are materialized from canonical `EvidenceUnit` records, never reconstructed from model prose or Chroma metadata alone.
+- Explicit text selections, bounding boxes, and evidence IDs outrank semantic search.
+- Assistant output alone cannot create persistent memory — project observations require verified evidence provenance; profile inference requires an explicit signal or cross-project recurrence.
+- Cognee/telemetry failures are visible but nonfatal to the study request; canonical evidence corruption or unsafe deletion is fail-closed.
+- Removing a paper or project cleans derived evidence before deleting the preserved source.
+
+</details>
+
+<details>
+<summary><strong>Citation graph & paper discovery architecture</strong></summary>
+
+Full detail: [`docs/citation-graph-and-paper-workflow-architecture.md`](docs/citation-graph-and-paper-workflow-architecture.md).
+
+Three deliberately separate surfaces, never conflated:
+
+1. **Durable project citation graph** — uploaded project papers (`paper:{file_id}`, `status="owned"`) and *provider-verified* citation edges between them. A durable edge requires provider-verified reference **and** matching reference text in the source PDF — never inferred from title similarity, search rank, or prose.
+2. **Transient exploration graph** — external papers (`external:{candidate_id}`, identity resolved in priority order DOI → arXiv ID → Semantic Scholar ID → OpenAlex ID → normalized title/authors/year) surfaced while browsing a paper or author. Cached, but never project membership.
+3. **Paper recommendations** — discovered/ranked external candidates from natural language (Chat/Pair Buddy). A recommendation becomes a project paper only after an explicit **Download** succeeds through the normal acquisition + ingestion path — never added to the durable graph just because it was displayed.
+
+`PaperMetadataService` is the provider-neutral boundary merging OpenAlex, Semantic Scholar, and arXiv into one `PaperMetadata` record (identifiers, citation counts/references, destinations, open-access facts, field-level provenance/confidence) — no raw provider response shape leaks past it. Google Scholar is a fallback destination for a human to inspect, never a citation authority or PDF source.
+
+</details>
+
+<details>
+<summary><strong>WebSocket event reference</strong></summary>
+
+All messages are `{ "type": str, "data": dict }`. Dispatch lives in `backend/app/websockets/handlers.py`.
+
+| Event | What it does |
+|---|---|
+| `BUILD_GRAPH` | Streams the curriculum graph: root+sections, then parallel per-section expansion (`GRAPH_NODE_ADDED`/`GRAPH_EDGE_ADDED`) → `GRAPH_BUILD_DONE` |
+| `LEARN_NODE` | RAG fetch scoped to the node's source paper(s) → streamed lesson (`LESSON_TOKEN`* → `LESSON_DONE`) |
+| `CHAT_TURN` | RAG fetch → optional Net Support web research → streamed answer (`CHAT_TOKEN`* → `CHAT_DONE`) |
+| `CONTEXT_CARD_REQUEST` | Infinite Wiki: resolves a page for the selected term → `WIKI_PAGE` → `WIKI_DONE` |
+| `WIKI_DEEPDIVE_REQUEST` / `WIKI_DEEPDIVE_SUMMARIZE` | Deep Dive: YouTube search + transcript summarization |
+| `FLASHCARDS_REQUEST` / `QUIZ_REQUEST` | Generate from question/content chunks → `FLASHCARDS_READY` / `QUIZ_READY` |
+| `FLASHCARD_GRADE` / `QUIZ_SUBMIT` | Journal append (+ `QUIZ_FEEDBACK` for quiz) |
+| `STUDY_BUDDY_INIT` / `STUDY_BUDDY_TURN` / `STUDY_BUDDY_AUDIO` | Pair Buddy/Feynman turns (text or transcribed audio) |
+| `TRANSCRIBE_AUDIO` / `TRANSCRIBE_AUDIO_CHUNK` | Dictation-only STT: transcript is inserted into the draft, never auto-sent |
+| `TTS_START` / `TTS_CANCEL` / `TTS_PLAYBACK_STATUS` | Voice output playback control |
+| `REPORT_COMPILE` / `REPORT_CLOSE` | Report Canvas: process/pool annotations into a synthesized report; flush the per-PDF cluster on close |
+| `COMMIT_PROJECT` | "Push": idea-observer evaluation (trajectory-aware) → `NODE_ASSESSMENT`; Graph Curator spawns exploration nodes (`GRAPH_NODE_ADDED`); project snapshot committed; Cognee push/flush + persona/citation-graph/intelligence refresh run in the background → `EVALUATION_DONE` |
+| `CLOSE_PROJECT` | Final wrap: re-evaluates the session, writes the Markdown summary export → `SESSION_COMPLETE` |
+| `UPDATE_NODE_STATUS` | Student manually marks a node `ongoing`/`completed` |
+| `STYLE_FEEDBACK` | Explicit learner style preference → written to profile memory |
+| `CACHE_CLEAR` | Dev: clears the deterministic output cache |
 
 </details>
 
@@ -607,6 +736,40 @@ npx vitest run
 | `STT_VAD_ENGINE` | ❌ | Live backend VAD engine for dictation: `none` (default), `ten`, or `silero` |
 | `VOICE_LOG_TRANSCRIPTS` | ❌ | When `false`, benchmark rows keep transcript length but omit full transcript text |
 | `VITE_BROWSER_VAD_ENABLED` | ❌ | Frontend browser VAD UX toggle. Defaults to enabled; it never trims uploaded audio |
+| `DEPLOYMENT_ENV` | ❌ | `desktop` (default) uncaps concurrency (e.g. 50 concurrent Cerebras calls) for local hardware. `demo` throttles internal semaphores severely (e.g. max 5 concurrent Cerebras calls) to survive constrained hosts like Hugging Face Spaces without OOM/429s |
+
+<details>
+<summary><strong>Local data layout (~/.studybuddy/)</strong></summary>
+
+Everything below lives under `~/.studybuddy/` — nothing leaves the machine except Cerebras inference calls and, optionally, Tavily/YouTube/scholar-provider lookups.
+
+| Path | Owner | What |
+|---|---|---|
+| `projects/registry/` | `project_service.py` | Project metadata registry |
+| `projects/uploads/{project_id}/` | `project_files.py` | Per-project uploaded files, isolated per project |
+| `projects/intelligence/` | `project_intelligence.py` | Auto-updated project brief, refreshed on Commit |
+| `projects/activity/` | `project_activity.py` | Project activity feed (Control Room) |
+| `pdfs/{file_id}.pdf` | `projects.py` / `library.py` | Content-addressed PDF cache, keyed by file SHA-256 |
+| `graphs/{project_id}.json` | `graph_state.py` | Live graph state (`ongoing`/`completed` nodes) |
+| `sessions/{project_id}.json` | `project_commit.py` | Commit snapshot / Project History |
+| `evidence/` | `evidence_store.py` | Canonical `EvidenceStore` (SQLite + FTS5) |
+| `regions/{project_id}/{document_id}.json` | `evidence_ingestion.py` | Detected/manual figure & table regions |
+| `annotations/{document_id}.json` | `annotation_service.py` | Margin notes |
+| `chroma/` | `chromadb_client.py` | ChromaDB (`paper_evidence`, `project_memory` collections) |
+| `cognee/` | `student_memory.py` | Cognee LanceDB + SQLite (`research_profile` dataset) |
+| `memory_integrity/` | `student_memory.py`, `memory_promotion.py` | Promotion-decision ledger, pending memory staging, temporal ledger |
+| `citation_graphs/` | `citation_graph.py` | Durable per-project citation graph |
+| `citation_exploration/` | `citation_exploration_store.py` | Transient paper/author exploration cache |
+| `recommendations/`, `recommendation_clarifications/` | `recommendation_service.py` | Paper recommendation + clarification cache |
+| `paper_metadata/` | `paper_metadata.py` | Resolved provider metadata cache (OpenAlex/Semantic Scholar/arXiv) |
+| `cache/` | `output_cache.py` | Deterministic LLM output cache |
+| `agent_control/` | `agent_control.py` | Editable project/learner/skill settings (persona engine) |
+| `summaries/` | `summary_writer.py` | Commit summary Markdown export |
+| `visual_lessons/` | `visual_lesson_store.py` | `/visualize` composition/chart engine cache |
+| `models/`, `voice/` | `tts_service.py`, `voice_selection.py` | Local STT/TTS model files and voice defaults |
+| `observability/` | `observability/config.py` | SigNoz/OTel artifact export root |
+
+</details>
 
 ---
 
@@ -635,6 +798,19 @@ The current v1 focuses on the working core: project-based paper reading, grounde
 | Speech and multimodal support | pywhispercpp / whisper.cpp, TEN VAD, Silero VAD, Gemma 4 vision path |
 | Testing and quality | pytest, pytest-asyncio, respx, Vitest, Testing Library, oxlint |
 | Local-first storage | `~/.studybuddy/` project registry, uploads, annotations, graphs, summaries, Cognee memory, and activity logs |
+
+<details>
+<summary><strong>Cerebras API & structured output contracts</strong></summary>
+
+- Model ID always pinned explicitly: `gemma-4-31b` (never omitted — the SDK may otherwise resolve a retired default). Vision calls (`SensesAgent`) must also use `gemma-4-31b`, not `llama-4-scout`.
+- Context: 32K MCL (message context limit) / 65K MSL.
+- Structured outputs: `response_format.type = "json_schema"`, `strict: true`, `additionalProperties: false` at every nesting level. `CerebrasClient._build_schema()` inlines `$ref`s (Cerebras strict mode rejects `$ref`) and fails fast locally, naming the offending field, if a schema uses a bare `dict[str, X]` (strict mode requires explicit `properties`; reshape to `list[SomeKeyValueModel]` instead).
+- Image input is multimodal `image_url` content, **base64 data URIs only** — hosted URLs aren't supported.
+- Reasoning is off by default; opt in per call with `reasoning_effort: "low"|"medium"|"high"`.
+- `CerebrasClient.structured_complete()` catches both `json.JSONDecodeError` and `pydantic.ValidationError` (Cerebras can return truncated/EOF'd JSON) and retries once.
+- Every agent-to-agent and agent-to-frontend boundary is one of these strict Pydantic contracts, never free-text parsing — a dozen independently-developed agents compose without any of them needing a bespoke parser for another agent's output.
+
+</details>
 
 ## License
 

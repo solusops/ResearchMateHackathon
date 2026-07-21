@@ -4,6 +4,7 @@ Every fact in grounded_truth must cite its RAG source. Visual generation now
 lives in dedicated engines (FormulaEngine, TextRefEngine, ShellVisualEngine,
 D3Engine) behind VisualModalityRouter, not in this class.
 """
+import re
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
@@ -33,15 +34,50 @@ class _FlashcardsPayload(BaseModel):
     cards: List[_Flashcard]
 
 
-class _FlashcardEvaluation(BaseModel):
-    is_good: bool = Field(description="True if flashcard stands alone perfectly without needing source text.")
-    has_latex_errors: bool = Field(description="True if there are malformed LaTeX commands (like \\v) or mismatched $ delimiters.")
-    has_hallucinated_terms: bool = Field(description="True if the card uses biological, technical, or specific jargon not present in the source.")
-    reason: str
+_BANNED_FLASHCARD_PHRASES = (
+    "the text explicitly states",
+    "according to the chunk",
+    "according to the source",
+    "the source mentions",
+    "the chunk mentions",
+    "is defined as",
+)
 
 
-class _FlashcardQualityPayload(BaseModel):
-    evaluations: List[_FlashcardEvaluation]
+def _normalized_flashcard_front(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+def _flashcard_rejection_reason(
+    card: _Flashcard,
+    chunk_count: int,
+    seen_fronts: set[str],
+) -> str | None:
+    front = card.front.strip()
+    back = card.back.strip()
+    if not front or not back:
+        return "front and back must both be non-empty"
+
+    normalized_front = _normalized_flashcard_front(front)
+    if normalized_front in seen_fronts:
+        return "question duplicates an accepted card"
+
+    combined = f"{front}\n{back}"
+    if front.count("$") % 2 or back.count("$") % 2:
+        return "math delimiters are unbalanced"
+    if re.search(r"\\v(?![A-Za-z])", combined):
+        return r"invalid \v LaTeX command"
+
+    lowered = combined.casefold()
+    if any(phrase in lowered for phrase in _BANNED_FLASHCARD_PHRASES):
+        return "card refers to the source instead of stating the concept directly"
+
+    indexes = card.source_chunk_indexes
+    if chunk_count == 0 and indexes:
+        return "source indexes must be empty when no chunks are available"
+    if any(type(index) is not int or index < 0 or index >= chunk_count for index in indexes):
+        return "source index is outside the supplied chunk range"
+    return None
 
 
 class _MCQOption(BaseModel):
@@ -230,7 +266,7 @@ class TutorAgent:
             {
                 "role": "system",
                 "content": (
-                    "Generate high-level, conceptual open-recall flashcards. "
+                    "Generate exactly 10 high-level, conceptual open-recall flashcards. "
                     "Do NOT focus on narrow trivia or fill-in-the-blanks. Synthesize information across the chunks. "
                     "front = conceptual question, back = comprehensive answer. "
                     "YOU ARE THE TUTOR. State facts directly as your own knowledge. "
@@ -246,63 +282,49 @@ class TutorAgent:
             },
         ]
         
-        good_cards = []
-        for attempt in range(3):
-            needed = 10 - len(good_cards)
-            if needed <= 0:
-                break
-                
-            # Temporarily instruct how many to generate
-            if attempt > 0:
-                messages[-1]["content"] += f"\n\n(Generate exactly {needed} new flashcards)"
-            else:
-                messages[-1]["content"] = user_content # ensure clean state
+        raw_payload = self._client.structured_complete(
+            messages, _FlashcardsPayload, model="gemma-4-31b"
+        )
 
-            raw_payload = self._client.structured_complete(messages, _FlashcardsPayload, model="gemma-4-31b")
+        accepted: list[_Flashcard] = []
+        seen_fronts: set[str] = set()
+        rejection_reasons: list[str] = []
 
-            # Quality Check Pass
-            qc_messages = [
-                {
-                    "role": "system",
-                    "content": (
-                        "Evaluate each flashcard strictly. "
-                        "1. Is it well-formatted? "
-                        "2. Are there any invalid LaTeX commands (e.g., \\v instead of \\hat{v} or v, unmatched $)? "
-                        "3. Does it hallucinate technical or biological terms not common knowledge or explicitly in the source? "
-                        "4. Does it use banned phrases like 'The text states', 'According to', or 'The chunk mentions'? "
-                        "Reject any question with broken LaTeX, hallucinations, or references to the source text."
-                    )
-                },
+        def accept_batch(cards: List[_Flashcard]) -> None:
+            for card_index, card in enumerate(cards):
+                if len(accepted) >= 10:
+                    return
+                reason = _flashcard_rejection_reason(card, len(chunks), seen_fronts)
+                if reason:
+                    rejection_reasons.append(f"Card {card_index}: {reason}")
+                    continue
+                accepted.append(card)
+                seen_fronts.add(_normalized_flashcard_front(card.front))
+
+        accept_batch(raw_payload.cards)
+        needed = 10 - len(accepted)
+        if needed > 0:
+            accepted_fronts = "\n".join(f"- {card.front.strip()}" for card in accepted) or "- None"
+            reasons = "\n".join(f"- {reason}" for reason in rejection_reasons) or "- Too few cards were returned"
+            repair_messages = [
+                *messages,
+                {"role": "assistant", "content": raw_payload.model_dump_json()},
                 {
                     "role": "user",
-                    "content": "Flashcards:\n" + "\n".join(f"{i}. Q: {c.front}\nA: {c.back}" for i, c in enumerate(raw_payload.cards))
-                }
+                    "content": (
+                        f"Generate exactly {needed} replacement flashcards. "
+                        "Return only new cards that satisfy the original source-grounding rules.\n\n"
+                        f"Accepted questions; do not repeat them:\n{accepted_fronts}\n\n"
+                        f"Deterministic validation failures to repair:\n{reasons}"
+                    ),
+                },
             ]
-            qc_payload = self._client.structured_complete(qc_messages, _FlashcardQualityPayload, model="gemma-4-31b")
-            
-            feedback = []
-            batch_good = []
-            for idx, (card, eval_res) in enumerate(zip(raw_payload.cards, qc_payload.evaluations)):
-                if eval_res.is_good and not eval_res.has_latex_errors and not eval_res.has_hallucinated_terms:
-                    batch_good.append(card)
-                else:
-                    feedback.append(f"Card {idx}: Rejected. Reason: {eval_res.reason}. LaTeX Error: {eval_res.has_latex_errors}. Hallucination: {eval_res.has_hallucinated_terms}")
-            
-            good_cards.extend(batch_good)
-            
-            if len(good_cards) < 10 and attempt < 2:
-                messages.append({"role": "assistant", "content": raw_payload.model_dump_json()})
-                messages.append({"role": "user", "content": (
-                    f"Out of that batch, {len(batch_good)} were accepted. The following were rejected by the QC Agent:\n"
-                    + "\n".join(feedback) + "\n\n"
-                    f"Please generate {10 - len(good_cards)} NEW flashcards. Fix the LaTeX and terminology errors mentioned above. Do not repeat accepted cards."
-                )})
+            repaired_payload = self._client.structured_complete(
+                repair_messages, _FlashcardsPayload, model="gemma-4-31b"
+            )
+            accept_batch(repaired_payload.cards)
 
-        # Fallback if too strict
-        if not good_cards:
-            good_cards = raw_payload.cards[:5]
-            
-        return _FlashcardsPayload(cards=good_cards[:10])
+        return _FlashcardsPayload(cards=accepted[:10])
 
     def generate_quiz(
         self, node_label: str, chunks: List[Dict[str, Any]], familiarity: str

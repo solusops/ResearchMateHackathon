@@ -3,14 +3,9 @@ import { useGraphStore } from "../store/graphStore"
 import { useProjectStore } from "../store/projectStore"
 import type { Flashcard, MCQ, NodeData, WSMessage } from "../types"
 import { ttsPlayback } from "../lib/ttsPlayback"
+import { API_BASE } from "../lib/apiBase"
 
-// Electron prod: file:// → direct localhost. Web demo: VITE_API_URL → Railway. Dev: Vite proxy.
-const _API_URL = import.meta.env.VITE_API_URL as string | undefined
-const WS_BASE = window.location.protocol === "file:"
-  ? "ws://127.0.0.1:8765"
-  : _API_URL
-    ? _API_URL.replace(/^http/, "ws")
-    : `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}`
+const WS_BASE = API_BASE.replace(/^http/, "ws")
 
 export function useWebSocket(projectId: string | null) {
   const ws = useRef<WebSocket | null>(null)
@@ -128,6 +123,9 @@ export function useWebSocket(projectId: string | null) {
           break
         case "CHAT_DONE":
           commitChatResponse((msg.data as { message_id?: string }).message_id)
+          break
+        case "CHAT_COMPACTED":
+          window.dispatchEvent(new CustomEvent("chat-compacted", { detail: msg.data }))
           break
         case "TTS_START":
           ttsPlayback.handleStart(msg.data as unknown as Parameters<typeof ttsPlayback.handleStart>[0])

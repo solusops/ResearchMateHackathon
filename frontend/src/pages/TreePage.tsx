@@ -296,7 +296,14 @@ export function TreePage({ session, sendEvent, onBack, onStartStudying, onNeedSe
       setCitationError(response.message || "Paper membership changed. Refresh the citation graph to recover.")
       setCitationLoading(false)
     }
-    if (!graph || !hasAuthoritativeGraph) return
+    if (!graph || !hasAuthoritativeGraph) {
+      // The acquisition response didn't carry a fresh graph (e.g. the
+      // post-download refresh hit a transient provider error server-side).
+      // Falling through here previously left the old graph/exploration view
+      // on screen with no indication the new paper wasn't reflected yet.
+      void loadCitationGraph(true)
+      return
+    }
     const addedNode = graph.nodes.find((candidate) => candidate.source_file_ids.some((fileId) => addedIds.includes(fileId)))
     setCitationGraph(graph)
     setCitationExploration(null)
@@ -307,7 +314,7 @@ export function TreePage({ session, sendEvent, onBack, onStartStudying, onNeedSe
     setCitationLoading(false)
     setSelectedCitationId(addedNode?.id ?? null)
     setHoveredCitationId(null)
-  }, [applyProjectDetail, papers, session?.projectId])
+  }, [applyProjectDetail, loadCitationGraph, papers, session?.projectId])
 
   useEffect(() => {
     const onPaperAdded = (event: Event) => {

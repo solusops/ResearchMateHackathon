@@ -280,6 +280,74 @@ describe("ChatTool", () => {
     expect(screen.getByText(/Finding YouTube videos/i)).toBeTruthy()
   })
 
+  it("shows the compact-context banner once history crosses the warn threshold, not before", () => {
+    renderChatTool()
+    expect(screen.queryByText(/getting long/i)).toBeNull()
+
+    act(() => {
+      useProjectStore.getState().setChatHistory([
+        { id: "m1", role: "user", content: "x".repeat(60000) },
+      ])
+    })
+
+    expect(screen.getByText(/getting long/i)).toBeTruthy()
+  })
+
+  it("sends CHAT_COMPACT with the full history when Compact context is clicked", () => {
+    const { sendEvent } = renderChatTool()
+    act(() => {
+      useProjectStore.getState().setChatHistory([
+        { id: "m1", role: "user", content: "a".repeat(30000) },
+        { id: "m2", role: "assistant", content: "b".repeat(30000) },
+      ])
+    })
+
+    fireEvent.click(screen.getByText("Compact context"))
+
+    expect(sendEvent).toHaveBeenCalledWith("CHAT_COMPACT", expect.objectContaining({
+      history: [
+        { role: "user", content: "a".repeat(30000) },
+        { role: "assistant", content: "b".repeat(30000) },
+      ],
+    }))
+    expect(screen.getByText(/Compacting/i)).toBeTruthy()
+  })
+
+  it("replaces the verbatim history with a single system summary once compaction completes", () => {
+    renderChatTool()
+    act(() => {
+      useProjectStore.getState().setChatHistory([
+        { id: "m1", role: "user", content: "x".repeat(60000) },
+      ])
+    })
+    fireEvent.click(screen.getByText("Compact context"))
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent("chat-compacted", { detail: { summary: "The student and assistant discussed attention." } }))
+    })
+
+    const history = useProjectStore.getState().chatHistory
+    expect(history).toHaveLength(1)
+    expect(history[0].role).toBe("system")
+    expect(history[0].content).toContain("The student and assistant discussed attention.")
+    expect(screen.queryByText(/getting long/i)).toBeNull()
+  })
+
+  it("'Not now' dismisses the banner without sending anything", () => {
+    const { sendEvent } = renderChatTool()
+    act(() => {
+      useProjectStore.getState().setChatHistory([
+        { id: "m1", role: "user", content: "x".repeat(60000) },
+      ])
+    })
+    expect(screen.getByText(/getting long/i)).toBeTruthy()
+
+    fireEvent.click(screen.getByText("Not now"))
+
+    expect(screen.queryByText(/getting long/i)).toBeNull()
+    expect(sendEvent).not.toHaveBeenCalledWith("CHAT_COMPACT", expect.anything())
+  })
+
   it("renders assistant messages as GitHub-flavored markdown", () => {
     useProjectStore.getState().addChatMessage({
       role: "assistant",

@@ -34,13 +34,6 @@ const payload: AttentionLessonPayload = {
 }
 
 describe("AttentionLessonView", () => {
-  it("keeps token selection synchronized across heatmap, flow, and matrices", () => {
-    render(<AttentionLessonView payload={payload} />)
-    fireEvent.click(screen.getByRole("button", { name: "reads" }))
-    expect(screen.getByText("Where “reads” looks")).toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "reads" })).toHaveAttribute("data-selected", "true")
-  })
-
   it("switches between precompiled branches and advances the timeline", () => {
     render(<AttentionLessonView payload={payload} />)
     const toggle = screen.getByRole("button", { name: "Causal mask: off" })

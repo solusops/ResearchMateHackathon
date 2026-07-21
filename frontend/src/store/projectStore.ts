@@ -174,7 +174,10 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
     })),
 
   appendStudyBuddyToken: (token) =>
-    set((s) => ({ streamingStudyBuddy: s.streamingStudyBuddy + token })),
+    set((s) => ({
+      streamingStudyBuddy: s.streamingStudyBuddy + token,
+      studyBuddyInitializing: false,
+    })),
 
   commitStudyBuddyResponse: () =>
     set((s) => {
@@ -190,6 +193,7 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
           { role: "study_buddy" as const, content, type },
         ],
         streamingStudyBuddy: "",
+        studyBuddyInitializing: false,
       }
     }),
 

@@ -178,7 +178,7 @@ async def websocket_endpoint(ws: WebSocket, project_id: str):
     async def run_event(event_type: str, data: dict) -> None:
         try:
             await handle_event(project_id, event_type, data)
-            if event_type in {"CHAT_TURN", "CONTEXT_CARD_REQUEST", "VISUALIZATION_REQUEST", "CHAT_VISUAL_REQUEST"}:
+            if event_type in {"CHAT_TURN", "CONTEXT_CARD_REQUEST", "VISUALIZATION_REQUEST", "CHAT_VISUAL_REQUEST", "CHAT_COMPACT"}:
                 logger.info("websocket event done project=%s type=%s", project_id, event_type)
         except (WebSocketDisconnect, ClientDisconnected, RuntimeError) as exc:
             logger.info("websocket event aborted project=%s type=%s detail=%s", project_id, event_type, exc)
@@ -205,7 +205,7 @@ async def websocket_endpoint(ws: WebSocket, project_id: str):
                     bool(data.get("selection_image_base64")),
                 )
             data = msg.get("data", {}) or {}
-            if event_type in {"CHAT_TURN", "CONTEXT_CARD_REQUEST", "VISUALIZATION_REQUEST", "CHAT_VISUAL_REQUEST"}:
+            if event_type in {"CHAT_TURN", "CONTEXT_CARD_REQUEST", "VISUALIZATION_REQUEST", "CHAT_VISUAL_REQUEST", "CHAT_COMPACT"}:
                 task = asyncio.create_task(run_event(event_type, data))
                 background_events.add(task)
                 task.add_done_callback(background_events.discard)

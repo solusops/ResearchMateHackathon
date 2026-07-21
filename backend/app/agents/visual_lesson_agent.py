@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from app.agents.cerebras_client import CerebrasClient
+from app.agents.senses_agent import VISION_MODEL_ID
 from app.schemas.visual_lesson import (
     AttentionLessonDraft,
     EvidenceBundle,
+    ExtractedChartDataset,
     PlanCritique,
     VisualizationRequest,
 )
@@ -80,7 +82,6 @@ class SemanticCompositionPlan(BaseModel):
     title: str
     interpretation: str
     facets: list[SemanticFacetPlan]
-    requirement_panel_ids: dict[str, list[str]] = Field(default_factory=dict)
     answer_markdown: str
 
 
@@ -234,7 +235,7 @@ class VisualLessonAgent:
             return plan, ["Composition plan review was unavailable; the schema-valid plan was validated deterministically."]
         return plan, []
 
-    def resolve_visual_intent(self, prompt: str) -> VisualizationIntentDecision:
+    def resolve_visual_intent(self, prompt: str, selection_text: str = "") -> VisualizationIntentDecision:
         lowered = re.sub(r"\s+", " ", prompt).lower()
         if ("adversarial neural" in lowered or "adversarial network" in lowered) and not any(
             term in lowered for term in ("gan", "generator", "discriminator", "adversarial example", "attack", "perturbation", "adversarial training")
@@ -259,16 +260,19 @@ class VisualLessonAgent:
             "or mathematical object to render, classify it as ambiguous and ask for that missing subject. For ambiguity return concrete options when "
             "they are genuinely available; an empty option list is allowed when free-text refinement is the honest path. Never ask about cosmetic choices."
         )
+        user_content = (
+            f"REQUEST:\n{prompt}\n\nSELECTED CONTEXT:\n{selection_text[:1600]}" if selection_text else prompt
+        )
         try:
             decision = self._client.structured_complete(
-                [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+                [{"role": "system", "content": system}, {"role": "user", "content": user_content}],
                 VisualizationIntentDecision,
                 reasoning_effort="low",
             )
-            return self._normalize_visual_intent(prompt, decision)
+            return self._normalize_visual_intent(prompt, selection_text, decision)
         except Exception:
-            words = len(re.findall(r"[A-Za-z0-9]+", prompt))
-            return self._normalize_visual_intent(prompt, VisualizationIntentDecision(
+            words = len(re.findall(r"[A-Za-z0-9]+", f"{prompt} {selection_text}"))
+            return self._normalize_visual_intent(prompt, selection_text, VisualizationIntentDecision(
                 specificity="exact" if words >= 12 else "open",
                 interpretation=prompt.strip(),
                 requested_views=["primary mechanism"],
@@ -277,9 +281,9 @@ class VisualLessonAgent:
             ))
 
     @staticmethod
-    def _normalize_visual_intent(prompt: str, decision: VisualizationIntentDecision) -> VisualizationIntentDecision:
+    def _normalize_visual_intent(prompt: str, selection_text: str, decision: VisualizationIntentDecision) -> VisualizationIntentDecision:
         """Keep modality-only requests out of the semantic-diagram renderer."""
-        lowered = re.sub(r"\s+", " ", prompt).lower()
+        lowered = re.sub(r"\s+", " ", f"{prompt} {selection_text}").lower()
         asks_for_mode = any(term in lowered for term in (
             "3d", "3-d", "three dimensional", "three-dimensional", "spatial environment",
             "2d", "2-d", "two dimensional", "two-dimensional", "animation", "simulation",
@@ -298,14 +302,58 @@ class VisualLessonAgent:
             )
         return decision
 
+    def extract_chart_dataset(
+        self, prompt: str, context_text: str = "", image_base64: str = ""
+    ) -> ExtractedChartDataset:
+        """Read a chart-ready dataset strictly from selected context (table text and/or a region image).
+
+        Never invents numbers -> has_data=False when the context does not contain a real
+        plottable dataset, so the caller can fall back to the illustrative/schematic path.
+        """
+        system = (
+            "Extract a chart-ready dataset strictly from the provided context. Each row is one "
+            "labeled data point: label is the category/series/axis name exactly as written (e.g. a "
+            "method name, a year, a group), value is its associated number. Transcribe only values "
+            "that are actually visible in the context -> never invent, estimate, or average unstated "
+            "numbers. If the request asks to compare a specific column or metric, prefer rows for "
+            "that metric; otherwise pick the single most prominent numeric column. If the context "
+            "contains no real numeric dataset that answers the request, set has_data to false and "
+            "leave rows empty.\n\n"
+            "Also choose chart_family, the visual best suited to what the labels actually are -> not "
+            "a default. Use bar whenever labels are named, unordered categories being compared against "
+            "each other (methods, models, subjects, groups, conditions) -> this is the common case for "
+            "a results/comparison table and must not become a line chart. Use line only when labels are "
+            "a genuine ordered sequence (time, epoch, sequential step) where a trend or trajectory is "
+            "the point. Use scatter for two independent continuous numeric measurements with no "
+            "inherent order. Use heatmap only for a two-dimensional category-by-category matrix of "
+            "values. If the request explicitly names a chart type, follow it unless the data makes "
+            "that literally impossible."
+        )
+        text_part = f"REQUEST:\n{prompt}\n\nCONTEXT:\n{context_text[:4000]}" if context_text else f"REQUEST:\n{prompt}"
+        if image_base64:
+            user_content: Any = [
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_base64}"}},
+                {"type": "text", "text": text_part},
+            ]
+        else:
+            user_content = text_part
+        try:
+            return self._client.structured_complete(
+                [{"role": "system", "content": system}, {"role": "user", "content": user_content}],
+                ExtractedChartDataset,
+                model=VISION_MODEL_ID if image_base64 else None,
+                reasoning_effort="low",
+            )
+        except Exception:
+            return ExtractedChartDataset(has_data=False)
+
     def plan_semantic_composition(self, prompt: str, intent: VisualizationIntentDecision) -> SemanticCompositionPlan:
         system = (
             "Create a visual-first scientific composition from bounded semantic diagrams. Return 1-4 complementary facets that share one interpretation. "
             "Use multiple facets for an open concept (for example architecture plus an unrolled process plus a state-flow view). Do not make a tutorial, "
             "timeline of teaching steps, or text-only facet. Nodes and edges must encode the requested mechanism. Node IDs must be unique within each facet; "
             "every edge endpoint must exist. Keep each facet under 18 nodes. Do not emit coordinates, formulas, HTML, JavaScript, SVG, D3, Three.js, or callbacks. "
-            "Every hard requirement must appear verbatim as a key in requirement_panel_ids and map to facet IDs that satisfy it. Do not claim observed data or "
-            "paper-specific facts. The answer_markdown must briefly explain what was rendered and any illustrative assumptions."
+            "Do not claim observed data or paper-specific facts. The answer_markdown must briefly explain what was rendered and any illustrative assumptions."
         )
         try:
             plan = self._client.structured_complete(
@@ -351,7 +399,6 @@ class VisualLessonAgent:
                 title=(intent.interpretation or prompt).strip().capitalize()[:90],
                 interpretation=intent.interpretation or prompt,
                 facets=facets,
-                requirement_panel_ids={requirement: [facets[0].facet_id] for requirement in intent.hard_requirements},
                 answer_markdown="I rendered the requested mechanism as coordinated schematic views. The layout is illustrative; the labeled relationships carry the scientific meaning.",
             )
         if not 1 <= len(plan.facets) <= 4:

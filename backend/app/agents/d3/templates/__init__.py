@@ -8,6 +8,9 @@ from . import chart_multi_line  # noqa: F401
 from . import chart_area  # noqa: F401
 from . import chart_scatter  # noqa: F401
 from . import chart_histogram  # noqa: F401
+from . import chart_pie  # noqa: F401
+from . import chart_donut  # noqa: F401
+from . import chart_data_table  # noqa: F401
 from . import hier_tree  # noqa: F401
 from . import hier_treemap  # noqa: F401
 from . import hier_sunburst  # noqa: F401

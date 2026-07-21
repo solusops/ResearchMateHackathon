@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react"
 import type { ProteinFeature, ProteinLessonPayload, ProteinViewSpec } from "../../types"
+import { API_BASE } from "../../lib/apiBase"
 import { EvidenceDrawer } from "./EvidenceDrawer"
 import { MolstarProteinViewer } from "./MolstarProteinViewer"
 import "./proteinLab.css"
@@ -24,7 +25,7 @@ export function ProteinLessonView({ payload, projectId, lessonId }: Props) {
   const [stepIndex, setStepIndex] = useState(0)
   const [resetNonce, setResetNonce] = useState(0)
   const [viewerError, setViewerError] = useState("")
-  const assetUrl = `http://127.0.0.1:8765/api/visual-lessons/${encodeURIComponent(projectId)}/${encodeURIComponent(lessonId)}/assets/${encodeURIComponent(spec.structure.coordinate_asset_id)}`
+  const assetUrl = `${API_BASE}/api/visual-lessons/${encodeURIComponent(projectId)}/${encodeURIComponent(lessonId)}/assets/${encodeURIComponent(spec.structure.coordinate_asset_id)}`
   const metadata = useMemo(() => {
     const items = [
       ["Structure", spec.structure.structure_id],

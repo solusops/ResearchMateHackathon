@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useSyncExternalStore } from "react"
 import type { CompositionPayload, CompositionSpec, ExpressionProgram, RuntimeCheckpoint, RuntimeScalar } from "../../types"
+import { API_BASE } from "../../lib/apiBase"
 
 export interface RuntimeSnapshot {
   revision: number
@@ -133,7 +134,7 @@ class CompositionRuntime {
   private async persist() {
     const sentRevision = this.snapshot.revision
     try {
-      const response = await fetch(`http://127.0.0.1:8765/api/visual-lessons/${encodeURIComponent(this.projectId)}/${encodeURIComponent(this.lessonId)}/checkpoint`, {
+      const response = await fetch(`${API_BASE}/api/visual-lessons/${encodeURIComponent(this.projectId)}/${encodeURIComponent(this.lessonId)}/checkpoint`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

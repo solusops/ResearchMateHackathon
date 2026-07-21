@@ -44,6 +44,9 @@ from app.services.graph_state import GraphStateManager
 from app.services.journal_service import JournalService
 from app.services.student_memory import StudentMemoryService
 from app.services.agent_control import AgentControlService
+from app.services.commit_adaptation import run_commit_adaptation
+from app.services.explicit_profile_capture import capture_explicit_profile_signal
+from app.services.student_interaction_log import append_student_interaction
 from app.services.context_pack import ContextPackService
 from app.services.chat_tts_stream import ChatTTSStream
 from app.services.research_context_tools import plan_research_context_tools
@@ -78,6 +81,22 @@ from app.websockets.connection_manager import ConnectionManager
 
 logger = logging.getLogger(__name__)
 
+
+def _log_pair_buddy_turn_phase(
+    project_id: str,
+    phase: str,
+    started_at: float,
+    *,
+    now: float | None = None,
+) -> None:
+    elapsed_ms = max(0, round(((time.monotonic() if now is None else now) - started_at) * 1000))
+    logger.info(
+        "[PAIR_BUDDY] turn phase=%s project=%s elapsed_ms=%d",
+        phase,
+        project_id[:8],
+        elapsed_ms,
+    )
+
 # All singletons are lazy -> nothing loads at import time so uvicorn binds
 # to the port immediately. Models and clients initialise on first request.
 _cm = ConnectionManager()
@@ -97,12 +116,6 @@ _recent_session_summaries: Dict[str, List[str]] = {}
 # Populated lazily, refreshed whenever _build_graph_streaming (re)builds a graph.
 _session_doc_ids_cache: Dict[str, List[str]] = {}
 _stt_audio_chunk_uploads: dict[str, dict[str, Any]] = {}
-
-_NAME_SIGNAL_PATTERNS = [
-    re.compile(r"\bmy name is\s+([A-Za-z][A-Za-z .'-]{1,80})", re.IGNORECASE),
-    re.compile(r"\bcall me\s+([A-Za-z][A-Za-z .'-]{1,80})", re.IGNORECASE),
-    re.compile(r"\b(?:i am|i'm)\s+([A-Z][a-zA-Z.'-]*(?:\s+[A-Z][a-zA-Z.'-]*){0,2})(?:[.!?\n,;:]|$)"),
-]
 
 STT_AUDIO_CHUNK_TTL_SECONDS = 10 * 60
 
@@ -275,12 +288,6 @@ async def _run_optional_web_context(query: str, selection_text: str = "") -> tup
         return web_text, [sq.entity_label for sq in sub_queries]
 
 
-async def _push_and_flush_memory(project_id, topic, journal, assessments, session_summary) -> None:
-    """Write grounded project observations, then flush durable student signals."""
-    await _memory.push_session(project_id, topic, journal, assessments, session_summary)
-    await _memory.flush_session(project_id)
-
-
 def _with_agent_control(project_id: str, agent_id: str, prior_context: str) -> str:
     """Append the editable ResearchMate operating profile to agent memory context."""
     try:
@@ -292,34 +299,6 @@ def _with_agent_control(project_id: str, agent_id: str, prior_context: str) -> s
     if prior_context:
         return f"{prior_context}\n\nResearchMate operating profile:\n{control_context}"
     return f"ResearchMate operating profile:\n{control_context}"
-
-
-def _extract_name_signal(text: str) -> str:
-    for pattern in _NAME_SIGNAL_PATTERNS:
-        match = pattern.search(text or "")
-        if not match:
-            continue
-        name = re.split(r"[.!?\n,;:]", match.group(1).strip())[0].strip()
-        if 1 < len(name) <= 80:
-            return name
-    return ""
-
-
-async def _remember_profile_signal(project_id: str, text: str) -> None:
-    name = _extract_name_signal(text)
-    if not name:
-        return
-    try:
-        await _memory.stage_profile_observation(
-            project_id,
-            f"The student's preferred name is {name}.",
-            kind="preferred_name",
-            attribution="explicit_student_statement",
-            confidence=1.0,
-        )
-        await _memory.flush_profile(project_id)
-    except Exception:  # noqa: BLE001 - memory must not break chat
-        logger.exception("Profile memory write failed")
 
 
 async def _build_agent_memory_context(
@@ -1320,7 +1299,12 @@ async def _handle_event_inner(project_id: str, event_type: str, data: Dict[str, 
             # no need to burn a web_search call or leave it to the model's guesswork.
             import datetime as _dt
             _today_note = f"Today's date is {_dt.date.today().strftime('%A, %B %d, %Y')}.\n\n"
-            asyncio.create_task(_remember_profile_signal(project_id, query))
+            _chat_interaction = append_student_interaction(
+                project_id=project_id, source="chat_turn", agent_id="tutor", text=query,
+            )
+            await capture_explicit_profile_signal(
+                project_id=project_id, interaction_id=_chat_interaction.interaction_id, user_text=query,
+            )
             history_msgs = data.get("history", [])
             memory_context = ""
             if context_tool_plan.use_memory_context:
@@ -1522,6 +1506,35 @@ async def _handle_event_inner(project_id: str, event_type: str, data: Dict[str, 
             )
             await chat_tts.finish()
             await _cm.send(project_id, "CHAT_DONE", {"message_id": message_id})
+
+    # ---- CHAT_COMPACT --------------------------------------------
+    # Distills a long chat's history into a short brief so the frontend can drop the
+    # verbatim messages -> keeps localStorage and the per-turn WS payload from growing
+    # unbounded as a single conversation runs long (see MAX_COMPACT_TRANSCRIPT_CHARS).
+    elif event_type == "CHAT_COMPACT":
+        message_id = str(data.get("message_id") or new_request_id("compact"))
+        history_msgs = data.get("history", [])
+        transcript = "\n\n".join(
+            f"{'Student' if h.get('role') in ('student', 'user') else 'Assistant'}: {h.get('content', '')}"
+            for h in history_msgs if h.get("content")
+        )
+        if not transcript.strip():
+            await _cm.send(project_id, "CHAT_COMPACTED", {"message_id": message_id, "summary": ""})
+            return
+        MAX_COMPACT_TRANSCRIPT_CHARS = 20000
+        if len(transcript) > MAX_COMPACT_TRANSCRIPT_CHARS:
+            transcript = transcript[-MAX_COMPACT_TRANSCRIPT_CHARS:]
+        system_msg = (
+            "Compact the following research-assistant chat transcript into a short context brief so the "
+            "conversation can continue without the full history. Preserve concrete facts, decisions, paper or "
+            "topic names, and any open questions the student may return to. Do not invent anything not present "
+            "in the transcript. Write 150-300 words of plain prose, no headers or bullet lists.\n\n"
+            f"Transcript:\n{transcript}"
+        )
+        summary = ""
+        async for token in _get_tutor()._client.stream_complete([{"role": "system", "content": system_msg}]):
+            summary += token
+        await _cm.send(project_id, "CHAT_COMPACTED", {"message_id": message_id, "summary": summary.strip()})
 
     # ---- TTS playback controls ----------------------------------
     elif event_type == "TTS_START":
@@ -1741,6 +1754,8 @@ async def _handle_event_inner(project_id: str, event_type: str, data: Dict[str, 
 
     # ---- STUDY_BUDDY_TURN ----------------------------------------
     elif event_type == "STUDY_BUDDY_TURN":
+        turn_started_at = time.monotonic()
+        _log_pair_buddy_turn_phase(project_id, "received", turn_started_at)
         intention_level = data.get("intention", intention)
         history = data.get("history", [])
         student_text = data.get("student_text", "")
@@ -1748,7 +1763,12 @@ async def _handle_event_inner(project_id: str, event_type: str, data: Dict[str, 
         flag_confirmed = data.get("flag_confirmed", None)
         project_context_enabled = bool(data.get("project_context_enabled", True))
         knowledge_mode = "net_support" if os.getenv("TAVILY_API_KEY") else "content_only"
-        asyncio.create_task(_remember_profile_signal(project_id, student_text))
+        _pair_buddy_interaction = append_student_interaction(
+            project_id=project_id, source="study_buddy_turn", agent_id="study_buddy", text=student_text,
+        )
+        await capture_explicit_profile_signal(
+            project_id=project_id, interaction_id=_pair_buddy_interaction.interaction_id, user_text=student_text,
+        )
         
         full = ""
         with observe_operation(
@@ -1765,7 +1785,10 @@ async def _handle_event_inner(project_id: str, event_type: str, data: Dict[str, 
                 )
                 if context_tool_plan.needs_memory_clarification:
                     full = context_tool_plan.clarification_prompt
+                    _log_pair_buddy_turn_phase(project_id, "context_ready", turn_started_at)
+                    _log_pair_buddy_turn_phase(project_id, "first_token", turn_started_at)
                     await _cm.send(project_id, "STUDY_BUDDY_TOKEN", {"token": full})
+                    _log_pair_buddy_turn_phase(project_id, "completed", turn_started_at)
                     await _cm.send(project_id, "STUDY_BUDDY_DONE", {})
                     return
                 pair_doc_ids: list[str] = []
@@ -1809,6 +1832,8 @@ async def _handle_event_inner(project_id: str, event_type: str, data: Dict[str, 
                     context_tools_used.append("memory_context")
                 if web_context:
                     context_tools_used.append("web_search")
+                _log_pair_buddy_turn_phase(project_id, "context_ready", turn_started_at)
+                first_token_logged = False
                 async for token in _get_study_buddy().evaluate_and_ask_next(
                     node_label=node_label,
                     chunks=chunks,
@@ -1824,6 +1849,9 @@ async def _handle_event_inner(project_id: str, event_type: str, data: Dict[str, 
                     context_tools_summary="+".join(context_tools_used),
                     web_context=web_context,
                 ):
+                    if not first_token_logged:
+                        _log_pair_buddy_turn_phase(project_id, "first_token", turn_started_at)
+                        first_token_logged = True
                     full += token
                     await _cm.send(project_id, "STUDY_BUDDY_TOKEN", {"token": token})
                 root_op.add_count("returned_evidence_count", len(chunks))
@@ -1837,6 +1865,7 @@ async def _handle_event_inner(project_id: str, event_type: str, data: Dict[str, 
                 )
                 root_op.mark_terminal("degraded")
                 full = "Oops, I encountered an error. Could you try again?"
+                _log_pair_buddy_turn_phase(project_id, "first_token", turn_started_at)
                 await _cm.send(project_id, "STUDY_BUDDY_TOKEN", {"token": full})
 
             _journal.append(
@@ -1847,6 +1876,7 @@ async def _handle_event_inner(project_id: str, event_type: str, data: Dict[str, 
                     data={"student_text": student_text, "response": full},
                 )
             )
+            _log_pair_buddy_turn_phase(project_id, "completed", turn_started_at)
             await _cm.send(project_id, "STUDY_BUDDY_DONE", {})
 
     # ---- STUDY_BUDDY_AUDIO (voice → STT → ResearchMate turn) ---------------------
@@ -1877,7 +1907,12 @@ async def _handle_event_inner(project_id: str, event_type: str, data: Dict[str, 
                 await _cm.send(project_id, "STUDY_BUDDY_DONE", {"error": "transcription returned empty"})
             else:
                 await _cm.send(project_id, "STUDY_BUDDY_TRANSCRIBED", {"text": text})
-                asyncio.create_task(_remember_profile_signal(project_id, text))
+                _audio_interaction = append_student_interaction(
+                    project_id=project_id, source="study_buddy_audio", agent_id="study_buddy", text=text,
+                )
+                await capture_explicit_profile_signal(
+                    project_id=project_id, interaction_id=_audio_interaction.interaction_id, user_text=text,
+                )
                 intention_level = data.get("intention", intention)
                 history = data.get("history", [])
                 feynman_mode = data.get("feynman_mode", False)
@@ -2149,18 +2184,14 @@ async def _handle_event_inner(project_id: str, event_type: str, data: Dict[str, 
         # usable; Cognee, persona, citation, and intelligence refresh in the background.
         async def _run_commit_background() -> None:
             try:
-                await _push_and_flush_memory(project_id, data.get("topic", ""), journal, assessments, session_summary)
-            except Exception as exc:
-                print("Memory Commit background failed:", exc)
-            try:
                 from app.services.project_activity import ProjectActivityService
 
                 activity = ProjectActivityService()
-                activity.record(project_id, "persona_update", "Persona engine updating from this Commit", status="running")
-                _agent_control.evolve_from_commit(project_id, session_summary, topic=data.get("topic", ""))
-                activity.record(project_id, "persona_update", "Persona engine updated from this Commit")
+                activity.record(project_id, "memory_adaptation", "Reviewing student interactions since last Commit", status="running")
+                await run_commit_adaptation(project_id=project_id)
+                activity.record(project_id, "memory_adaptation", "Student memory and persona updated from this Commit")
             except Exception as exc:
-                print("Persona evolution failed:", exc)
+                print("Commit adaptation background failed:", exc)
             try:
                 from app.services.citation_graph import CitationGraphService
                 from app.services.project_activity import ProjectActivityService
@@ -2218,49 +2249,43 @@ async def _handle_event_inner(project_id: str, event_type: str, data: Dict[str, 
     elif event_type == "CONTEXT_CARD_REQUEST":
         selection_text = data.get("selection_text", "")
         intention = data.get("intention", "learn")
-        surrounding_context = data.get("surrounding_context", "")
-        parent_context = data.get("parent_context", "")
-        with observe_operation(
-            "rag.request", subsystem="rag", consumer="wiki"
-        ) as root_op:
+        anchor_id = f"wiki_{hash(selection_text) & 0xFFFFFF}"
+        cache_key = _cache.make_key("WIKIPEDIA_CARD", intention, anchor_id, [], selection_text)
+        cached = _cache.get(cache_key)
+        if cached:
+            await _cm.send(project_id, "WIKI_PAGE", cached)
+            await _cm.send(project_id, "WIKI_DONE", {})
+        else:
             try:
-                chunks = await _get_chunks(
-                    project_id,
-                    selection_text or surrounding_context or "selected paper passage",
-                    n=8,
-                    document_ids=await _session_all_doc_ids(project_id) or None,
-                    consumer="wiki",
-                    selection_anchors=_request_selection_anchors(data),
-                )
-                project_memory, student_memory = await _recall_memory_channels(
-                    project_id, selection_text, ConsumerType.WIKI
-                )
-                full = ""
-                async for token in _wiki.stream_card(
-                    selection_text,
-                    surrounding_context,
-                    chunks,
-                    intention,
-                    parent_context=parent_context,
-                    knowledge_mode="net_support" if os.getenv("TAVILY_API_KEY") else "content_only",
-                    project_memory=project_memory,
-                    student_memory=student_memory,
-                ):
-                    full += token
-                    await _cm.send(project_id, "WIKI_TOKEN", {"token": token})
-                root_op.add_count("returned_evidence_count", len(chunks))
-            except Exception as exc:
-                logger.exception("Structured Infinite Wiki card failed")
-                root_op.record_exception(
-                    exc,
-                    escaped=False,
-                    stage="context_composition",
-                    category="wiki_response_fallback",
-                )
-                root_op.mark_terminal("degraded")
-                await _cm.send(project_id, "WIKI_TOKEN", {
-                    "token": "I couldn't build a grounded card from the current project evidence."
-                })
+                page = await _wikipedia.resolve(selection_text)
+                if page is None:
+                    payload = {
+                        "term": selection_text,
+                        "title": selection_text,
+                        "extract": "",
+                        "url": "",
+                        "image_url": "",
+                        "thumbnail_url": "",
+                        "sections": [],
+                        "attribution": "No matching Wikipedia page found.",
+                    }
+                else:
+                    payload = {"term": selection_text, **page.model_dump()}
+                _cache.put(cache_key, payload)
+                await _cm.send(project_id, "WIKI_PAGE", payload)
+            except Exception:
+                logger.exception("Wikipedia Infinite Wiki card failed")
+                payload = {
+                    "term": selection_text,
+                    "title": selection_text,
+                    "extract": "",
+                    "url": "",
+                    "image_url": "",
+                    "thumbnail_url": "",
+                    "sections": [],
+                    "attribution": "Wikipedia lookup failed.",
+                }
+                await _cm.send(project_id, "WIKI_PAGE", payload)
             finally:
                 await _cm.send(project_id, "WIKI_DONE", {})
 
@@ -2317,10 +2342,10 @@ async def _handle_event_inner(project_id: str, event_type: str, data: Dict[str, 
             "SESSION_COMPLETE",
             {"markdown": markdown, "patches": []},
         )
-        # Fire-and-forget Cognee push: cache the summary, then flush to the permanent graph
-        asyncio.create_task(
-            _push_and_flush_memory(project_id, data.get("topic", ""), journal, assessments, session_summary)
-        )
+        # Fire-and-forget: review any student interactions still unreviewed
+        # since the last Commit (the cursor-based batching means this is a
+        # no-op if nothing changed since the last successful Commit).
+        asyncio.create_task(run_commit_adaptation(project_id=project_id))
 
         # Same Session History commit Push does -> in case a session ends without a prior Push.
         from app.services.project_commit import commit_project_snapshot

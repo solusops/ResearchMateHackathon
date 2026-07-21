@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useState } from "react"
 import type { CompositionPayload, RuntimeScalar } from "../../types"
+import { API_BASE } from "../../lib/apiBase"
 import { CompositionChart } from "./CompositionChart"
 import { CompositionThreeScene } from "./CompositionThreeScene"
 import { MolstarProteinViewer } from "./MolstarProteinViewer"
@@ -47,7 +48,7 @@ export function CompositionVisualization({payload,projectId,lessonId}:{payload:C
         if(panel.kind==="diagram"&&panel.diagram_type==="semantic"&&panel.semantic) return <div className="composition-panel composition-panel--semantic" key={panel.panel_id}><SemanticDiagram panel={panel} selection={snapshot.selection} onSelect={onSelect}/></div>
         if(panel.kind==="equation") return <div className="composition-panel composition-panel--equations" key={panel.panel_id}>{panel.equations.map(equation=><code key={equation}>{equation}</code>)}<dl>{payload.spec.derived_values.map(value=><div key={value.value_id}><dt>{value.label}</dt><dd>{snapshot.derived[value.value_id]?.toFixed(value.display_precision)} {value.unit}</dd></div>)}</dl></div>
         if(panel.kind==="annotation") return <div className="composition-panel composition-panel--annotation" key={panel.panel_id}>{panel.text}</div>
-        if(panel.kind==="molecular"&&projectId&&lessonId) return <div className="composition-panel composition-panel--molecular" key={panel.panel_id}><MolstarProteinViewer assetUrl={`http://127.0.0.1:8765/api/visual-lessons/${encodeURIComponent(projectId)}/${encodeURIComponent(lessonId)}/assets/${panel.asset_id}`} format={panel.coordinate_format} view={{representation:"cartoon",color_scheme:"chain",spin:false,background:"cream",visible_feature_ids:[]}} resetNonce={0} onError={setMolecularError}/>{molecularError&&<span>{molecularError}</span>}</div>
+        if(panel.kind==="molecular"&&projectId&&lessonId) return <div className="composition-panel composition-panel--molecular" key={panel.panel_id}><MolstarProteinViewer assetUrl={`${API_BASE}/api/visual-lessons/${encodeURIComponent(projectId)}/${encodeURIComponent(lessonId)}/assets/${panel.asset_id}`} format={panel.coordinate_format} view={{representation:"cartoon",color_scheme:"chain",spin:false,background:"cream",visible_feature_ids:[]}} resetNonce={0} onError={setMolecularError}/>{molecularError&&<span>{molecularError}</span>}</div>
         return null
       })}
     </div>

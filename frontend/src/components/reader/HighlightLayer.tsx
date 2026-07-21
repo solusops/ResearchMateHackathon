@@ -10,14 +10,14 @@ interface PageSize {
 
 interface Props {
   pageNumber: number
-  pageRef: React.RefObject<HTMLDivElement | null>
+  pageEl: HTMLDivElement | null
 }
 
 function snippetsForPage(snippets: SelectionSnippet[], page: number) {
   return snippets.filter((s) => s.page_number === page).flatMap((s) => s.boxes)
 }
 
-export function HighlightLayer({ pageNumber, pageRef }: Props) {
+export function HighlightLayer({ pageNumber, pageEl }: Props) {
   const { activeSelectionGroup, committedAnnotations, activeAnnotationId, setActiveAnnotation, cursorMode, blinkTarget } =
     useInteractionStore()
   const { selectionSnippets, setSelection } = useContextStore()
@@ -39,7 +39,7 @@ export function HighlightLayer({ pageNumber, pageRef }: Props) {
   }
 
   useEffect(() => {
-    const el = pageRef.current
+    const el = pageEl
     if (!el) return
     const ro = new ResizeObserver(() => {
       setSize({ width: el.offsetWidth, height: el.offsetHeight })
@@ -47,7 +47,7 @@ export function HighlightLayer({ pageNumber, pageRef }: Props) {
     ro.observe(el)
     setSize({ width: el.offsetWidth, height: el.offsetHeight })
     return () => ro.disconnect()
-  }, [pageRef])
+  }, [pageEl])
 
   useEffect(() => {
     if (blinkTarget && blinkTarget.page === pageNumber) {

@@ -27,6 +27,7 @@ class RecommendRequest(BaseModel):
     project_id: str = Field(min_length=1, max_length=128)
     query: str | None = Field(default=None, max_length=4000)
     project_context_enabled: bool = True
+    selection_text: str | None = Field(default=None, max_length=4000)
 
 class PaperResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -120,6 +121,7 @@ class RecommendationContinuationRequest(BaseModel):
     project_id: str = Field(min_length=1, max_length=128)
     clarification_token: str = Field(min_length=16, max_length=256)
     answer: str = Field(min_length=1, max_length=1000)
+    selection_text: str | None = Field(default=None, max_length=4000)
 
 
 class AddRecommendationRequest(BaseModel):
@@ -164,6 +166,7 @@ async def recommend_papers(req: RecommendRequest):
         citation_graph=citation_graph,
         graph_labels=graph_labels,
         use_project_context=req.project_context_enabled,
+        selection_text=req.selection_text,
     )
     if isinstance(outcome, RecommendationClarification):
         _activity.record(req.project_id, "recommendation", "Paper discovery is awaiting one clarification", metadata={"question": outcome.question})
@@ -186,6 +189,7 @@ async def continue_recommendation(req: RecommendationContinuationRequest):
             answer=req.answer,
             citation_graph=citation_graph,
             graph_labels=graph_labels,
+            selection_text=req.selection_text,
         )
     except ClarificationExpiredError as exc:
         raise HTTPException(410, str(exc)) from exc

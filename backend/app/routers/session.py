@@ -64,8 +64,8 @@ async def commit_session(req: CommitRequest):
     """Kept for compatibility -> the frontend no longer calls this directly.
 
     Session History is now committed automatically as part of Push
-    (COMMIT_PROJECT, see handlers.py's _push_and_flush_memory), which
-    calls the same commit_project_snapshot() this route delegates to.
+    (COMMIT_PROJECT, see handlers.py's commit_project_snapshot() call),
+    which calls the same commit_project_snapshot() this route delegates to.
     """
     from app.services.project_commit import commit_project_snapshot
 

@@ -134,12 +134,30 @@ class CerebrasClient:
             if not isinstance(obj, dict):
                 return
             if obj.get("type") == "object":
+                if "properties" not in obj and "anyOf" not in obj and isinstance(obj.get("additionalProperties"), dict):
+                    # An open-ended dict[str, X] field -> Cerebras strict json_schema mode rejects
+                    # any object schema that isn't fully enumerated ("Object fields require at least
+                    # one of: 'properties' or 'anyOf'"). This only ever surfaces as a confusing 400
+                    # from the API well after the request is built, so fail immediately and name the
+                    # field instead. Reshape dict[str, X] into a list of an explicit {key, value} model.
+                    raise ValueError(
+                        f"Cerebras schema build hit an open-ended dict field ({obj.get('title', 'unnamed field')!r}) "
+                        "-- strict json_schema mode requires every object schema to declare 'properties' or "
+                        "'anyOf'. Replace the dict[str, X] field with a list of an explicit Pydantic model "
+                        "(e.g. list[KeyValue] with key/value fields) instead."
+                    )
                 obj.setdefault("additionalProperties", False)
             if obj.get("type") == "string":
                 # Cerebras strict json_schema mode rejects minLength/maxLength on
                 # string types ("Invalid fields for schema with types ['string']").
                 obj.pop("minLength", None)
                 obj.pop("maxLength", None)
+            if obj.get("type") == "array":
+                # Cerebras likewise rejects JSON Schema cardinality keywords on
+                # arrays. Pydantic still enforces these constraints after the
+                # response is parsed; only the provider-facing schema is relaxed.
+                obj.pop("minItems", None)
+                obj.pop("maxItems", None)
             for v in obj.values():
                 if isinstance(v, list):
                     for item in v:

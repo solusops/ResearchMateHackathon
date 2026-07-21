@@ -9,12 +9,170 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-from typing import Any, Dict, List
+from typing import Any, Awaitable, Callable, Dict, List, Literal, Mapping
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.services.paper_metadata import PaperMetadataService
 from app.services.paper_acquisition import sanitize_acquisition_candidate
 
 _OPENALEX_URL = "https://api.openalex.org/works"
+_OPENALEX_BASE = "https://api.openalex.org"
+OpenAlexRequest = Callable[[str, Mapping[str, Any]], Awaitable[Mapping[str, Any]]]
+
+
+class AuthorCandidate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    openalex_id: str
+    name: str
+    works_count: int = 0
+    cited_by_count: int = 0
+
+
+class AuthorResolution(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["resolved", "ambiguous", "not_found"]
+    candidates: list[AuthorCandidate] = Field(default_factory=list)
+
+
+async def _request_openalex_json(path: str, params: Mapping[str, Any]) -> Mapping[str, Any]:
+    import httpx
+
+    request_params = dict(params)
+    if os.getenv("OPENALEX_API_KEY"):
+        request_params["api_key"] = os.environ["OPENALEX_API_KEY"]
+    if os.getenv("OPENALEX_MAILTO"):
+        request_params["mailto"] = os.environ["OPENALEX_MAILTO"]
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        response = await client.get(f"{_OPENALEX_BASE}/{path.lstrip('/')}", params=request_params)
+    if response.status_code >= 400:
+        raise RuntimeError(f"OpenAlex HTTP {response.status_code}")
+    payload = response.json()
+    return payload if isinstance(payload, Mapping) else {}
+
+
+def _openalex_entity_id(value: Any) -> str:
+    return str(value or "").rstrip("/").rsplit("/", 1)[-1]
+
+
+def _normalized_name(value: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", value.casefold())).strip()
+
+
+async def resolve_author(
+    name: str,
+    *,
+    request_json: OpenAlexRequest = _request_openalex_json,
+) -> AuthorResolution:
+    """Resolve a person name without silently choosing between exact namesakes."""
+    if not name.strip():
+        return AuthorResolution(status="not_found")
+    try:
+        payload = await request_json("authors", {"search": name, "per-page": 10})
+    except Exception:
+        return AuthorResolution(status="not_found")
+    expected = _normalized_name(name)
+    exact: list[AuthorCandidate] = []
+    for row in payload.get("results") or []:
+        if not isinstance(row, Mapping):
+            continue
+        display_name = str(row.get("display_name") or "")
+        author_id = _openalex_entity_id(row.get("id"))
+        if author_id and _normalized_name(display_name) == expected:
+            exact.append(AuthorCandidate(
+                openalex_id=author_id,
+                name=display_name,
+                works_count=max(0, int(row.get("works_count") or 0)),
+                cited_by_count=max(0, int(row.get("cited_by_count") or 0)),
+            ))
+    exact.sort(key=lambda item: (-item.cited_by_count, -item.works_count, item.openalex_id))
+    if not exact:
+        return AuthorResolution(status="not_found")
+    return AuthorResolution(status="resolved" if len(exact) == 1 else "ambiguous", candidates=exact)
+
+
+async def fetch_author_works(
+    author_id: str,
+    n: int = 5,
+    year_start: int | None = None,
+    year_end: int | None = None,
+    ranking: Literal["citation_count", "publication_date", "relevance", "combined"] = "citation_count",
+    *,
+    request_json: OpenAlexRequest = _request_openalex_json,
+) -> List[Dict[str, Any]]:
+    """Fetch works structurally filtered to one resolved OpenAlex author."""
+    clean_id = _openalex_entity_id(author_id)
+    if not clean_id:
+        return []
+    filters = [f"authorships.author.id:{clean_id}"]
+    if year_start is not None:
+        filters.append(f"from_publication_date:{year_start}-01-01")
+    if year_end is not None:
+        filters.append(f"to_publication_date:{year_end}-12-31")
+    sort = "publication_date:desc" if ranking == "publication_date" else "cited_by_count:desc"
+    try:
+        payload = await request_json("works", {
+            "filter": ",".join(filters),
+            "sort": sort,
+            "per-page": max(1, min(50, n)),
+        })
+    except Exception:
+        return []
+    return _works_to_papers(payload.get("results") or [], n)
+
+
+async def fetch_ranked_papers(
+    n: int = 5,
+    year_start: int | None = None,
+    year_end: int | None = None,
+    ranking: Literal["citation_count", "publication_date"] = "citation_count",
+    *,
+    request_json: OpenAlexRequest = _request_openalex_json,
+) -> List[Dict[str, Any]]:
+    """Rank the provider work corpus without inventing a lexical topic query."""
+    filters: list[str] = []
+    if year_start is not None:
+        filters.append(f"from_publication_date:{year_start}-01-01")
+    if year_end is not None:
+        filters.append(f"to_publication_date:{year_end}-12-31")
+    params: dict[str, Any] = {
+        "sort": "publication_date:desc" if ranking == "publication_date" else "cited_by_count:desc",
+        "per-page": max(1, min(50, n)),
+    }
+    if filters:
+        params["filter"] = ",".join(filters)
+    try:
+        payload = await request_json("works", params)
+    except Exception:
+        return []
+    return _works_to_papers(payload.get("results") or [], n)
+
+
+def _works_to_papers(rows: Any, n: int) -> List[Dict[str, Any]]:
+    papers: List[Dict[str, Any]] = []
+    for work in rows:
+        if not isinstance(work, Mapping):
+            continue
+        metadata = PaperMetadataService.from_openalex_work(work)
+        candidate = sanitize_acquisition_candidate(metadata.candidate_dict())
+        papers.append({
+            **candidate,
+            "title": metadata.title or "Untitled",
+            "authors": metadata.authors or _authors(dict(work)),
+            "year": metadata.year,
+            "venue": metadata.venue,
+            "abstract": metadata.abstract,
+            "cited_by": metadata.cited_by,
+            "url": metadata.canonical_url or _best_url(dict(work)),
+            "doi": metadata.identifiers.doi,
+            "arxiv_id": metadata.identifiers.arxiv_id,
+            "openalex_id": metadata.identifiers.openalex_id,
+            "provider": metadata.provider,
+            "source": "OpenAlex",
+        })
+    return papers[:n]
 
 
 def _title_match_confidence(query: str, title: str) -> float:
@@ -258,3 +416,60 @@ async def fetch_anchor_neighborhood(
 async def fetch_related_papers(seed_title: str, n: int = 12) -> List[Dict[str, Any]]:
     """Compatibility alias for callers that already have an explicit paper title."""
     return await fetch_anchor_neighborhood(seed_title, n=n, explicit_seed=True)
+
+
+async def resolve_paper_by_title(title: str, *, min_confidence: float = 0.70) -> Dict[str, Any] | None:
+    """Resolve a single, explicitly named paper title to its best OpenAlex match.
+
+    Used when the student names exactly one paper ("I want the paper X") rather than asking
+    for a set of recommendations -> returns at most one confidently-matched paper, never a
+    padded list of unrelated candidates. Returns None if no result clears `min_confidence`,
+    so the caller can fall back to a normal search instead of surfacing a wrong paper.
+    """
+    if not title.strip():
+        return None
+    import httpx
+
+    common: Dict[str, Any] = {}
+    if os.getenv("OPENALEX_API_KEY"):
+        common["api_key"] = os.environ["OPENALEX_API_KEY"]
+    if os.getenv("OPENALEX_MAILTO"):
+        common["mailto"] = os.environ["OPENALEX_MAILTO"]
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(_OPENALEX_URL, params={**common, "search": title, "per_page": 8})
+            if resp.status_code != 200:
+                return None
+            results = resp.json().get("results") or []
+    except Exception as exc:  # network/parse errors are non-fatal
+        print("OpenAlex title resolution error:", exc)
+        return None
+    if not results:
+        return None
+    best = max(results, key=lambda work: _title_match_confidence(title, str(work.get("display_name") or "")))
+    if _title_match_confidence(title, str(best.get("display_name") or "")) < min_confidence:
+        return None
+
+    metadata = PaperMetadataService.from_openalex_work(best)
+    candidate = sanitize_acquisition_candidate(metadata.candidate_dict())
+    matched_title = metadata.title or "Untitled"
+    if len(matched_title) > 150:
+        matched_title = matched_title[:147] + "..."
+    return {
+        **candidate,
+        "title": matched_title,
+        "authors": metadata.authors or _authors(best),
+        "year": metadata.year,
+        "venue": metadata.venue,
+        "abstract": metadata.abstract,
+        "cited_by": metadata.cited_by,
+        "url": metadata.canonical_url or _best_url(best),
+        "doi": metadata.identifiers.doi,
+        "arxiv_id": metadata.identifiers.arxiv_id,
+        "openalex_id": metadata.identifiers.openalex_id,
+        "provider": metadata.provider,
+        "source": "OpenAlex",
+        "seed_relation": f"Directly requested paper: {matched_title}",
+        "seed_relative_score": 1.0,
+        "anchor_hits": [matched_title],
+    }
