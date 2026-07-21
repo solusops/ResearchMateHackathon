@@ -25,106 +25,12 @@ The language model (Gemma 4 on Cerebras) is the fast, grounded voice.
 
 ---
 
-## The Problem
 
-Reading research is a long-horizon, accumulating activity but the tools for it have no memory and no shape.
+<details><summary>
 
-- **Chatbots forget.** A pure-RAG tutor (or a raw LLM) knows only *what the current document says*. Reload the same paper next week and it re-explains what you've mastered, re-asks what you've answered, and never notices you've been stuck on the same idea for three sessions. There is no *you* in the loop.
-- **Material arrives over time, but tools are one-shot.** Real study grows a corpus incrementally - add a chapter today, a problem set next week, connect them later. Session-based tools treat every upload as a disposable, isolated event with no through-line.
-- **LLMs hallucinate, and "it rendered" isn't "it's right."** A model will happily fabricate a citation, a formula, or a visualization that runs cleanly and teaches something false.
-- **"Understanding" gets faked with numbers.** A monotone score bolted onto a graph measures activity, not whether an *idea* actually holds up against the source.
+## Feature Gallery
 
-## The Solution
-
-ResearchMate is a grounded, **memory-load-bearing** research partner.
-
-Your material groups into resumable **projects**; a knowledge graph gives it shape; every answer is sourced from *your* content; and a local hybrid graph+vector memory of *how you read, struggle, and explore* underlies every agent - so the lab rearranges itself around **this** learner and **this** research direction, not just the document open right now.
-
-```mermaid
-flowchart LR
-  U["Upload your material<br/>(grouped into Projects)"] --> G["Auto-extracted<br/>Knowledge Graph"]
-  G --> S["Workspace: Wiki · Chat<br/>Pair Buddy · Citation Graph"]
-  S --> C["Commit"]
-  C --> M[("Cognee memory<br/>day 10 &gt; day 1")]
-  M -.->|"read before every action<br/>(Brain · Tutor · Evaluator · Curator)"| G
-```
-
-- **Grounded-only.** Agents organises and rephrases *your* material and cites every claim (`[Source: file, chunk N]`); it never invents facts from its weights (except explicitly-cited web results in Net mode).
-- **Memory changes behavior, not just prompts.** The Brain restructures the curriculum on your history, the Tutor adapts per-concept, the Evaluator judges your ideas against your trajectory, and the Graph Curator spawns nodes for what you explored off-path (detailed below).
-- **Ideas judged against sources, students never scored.** Two honest node states (`ongoing` / `completed`) and a cited-prose *idea-observer* replace fabricated mastery numbers.
-- **Hallucination-resistant by construction.** Verbatim, self-checking anchors and a plan→QC→code→QC visual loop make fabricated content *unusable*, not merely discouraged.
-
----
-
-## Cognee: the memory that makes it a study *partner*
-
-The single most important thing about ResearchMate is that it doesn't start from zero every time.
-
-RAG alone (ChromaDB, here) only knows **what the uploaded material says**.
-
-Reload the same paper next week and a pure-RAG tutor re-teaches what you've mastered, re-asks what you've answered, and never notices you've been stuck on the same idea across three sessions.
-
-[**Cognee**](https://www.cognee.ai/) is the layer that closes that gap, it remembers **how *this* student thinks**, persisted locally as a hybrid knowledge graph + vectors, and it is **load-bearing, not a bolt-on**: pull Cognee out and the app behaves *differently*, because memory shapes what the agents actually do.
-
-Concretely, memory changes agent behavior at four points:
-
-- **The Brain Agent branches the curriculum *structurally* on memory - it doesn't just read it as context.** Before a single node is drawn, `query_prior_knowledge()` recalls what you've engaged before, and the tree is **restructured**: ground you've mastered is collapsed or omitted, a **scaffold** node is inserted where your history reveals a gap, and sections are ordered from known → new. Nodes carry a `memory_tag` (`new` / `review` / `scaffold`) so the reshaping is visible in the graph itself - a returning student literally gets a different tree.
-- **The Evaluator is a memory *reader*, not just a writer.** At Commit it judges each idea against your **trajectory** - "still conflates X as in an earlier session", "moved from *what-is* to *why* questions here" - not the current session in isolation. It's an **idea-observer**: it writes grounded, cited prose observations about your *ideas* (`cognee.remember()`), never a fabricated score.
-- **The Tutor adapts per-concept from your cross-document history.** Opening a lesson pulls that concept's memory and adapts - skimming what you have, leaning into what you've struggled with - instead of teaching every student the same words.
-- **A dedicated Graph Curator reads Cognee** to tell genuine engagement (an idea you actually developed) from a passing mention, and spawns new, distinctly-coloured "exploration" nodes for what you discovered off the planned path.
-
-```mermaid
-flowchart TB
-  subgraph READ["READ - before acting: query_prior_knowledge() → recall(INSIGHTS)"]
-    B["Brain Agent<br/>branches the curriculum structurally"]
-    T["Tutor<br/>adapts each lesson per-concept"]
-    E["Evaluator<br/>judges ideas against your trajectory"]
-  end
-  B & T & E --> J["Interaction Journal"]
-  J -->|"Commit"| OBS["Idea-Observer<br/>cited prose observations (no scores)"]
-  J -->|"Commit"| CUR["Graph Curator<br/>spawns exploration nodes"]
-  OBS -->|"remember() + improve()"| COG[("Cognee<br/>~/.studybuddy/cognee")]
-  CUR --> COG
-  COG -.->|"feeds the next READ"| READ
-```
-
-And it never leaves the machine.
-
-Cognee's data root is pinned to `~/.studybuddy/cognee/` (LanceDB for vectors, SQLite for relational metadata), and even its *embedding model* runs locally (`fastembed` / `sentence-transformers`) so a student's learning history is only ever on disk and in the grounded LLM calls that read and write it.
-
-Without Cognee, ResearchMate is a well-built single-session RAG tutor. With it, **day 10 is structurally smarter than day 1** - which is the whole point of a study *partner*.
-
-<details>
-<summary><strong>Cognee memory internals — bootstrap, write/flush, and the day-10-vs-day-1 mechanism</strong></summary>
-
-**Bootstrap** (`app/main.py` lifespan, `app/services/cognee_bootstrap.py`): Cerebras is aliased as an OpenAI-compatible LiteLLM provider (`llm_model="openai/gemma-4-31b"`, Cerebras's own base URL), `llm_instructor_mode="json_schema_mode"` is forced (Cerebras doesn't reliably support instructor's default TOOLS-mode extraction, so without this Gemma can emit markdown-fenced JSON that fails Cognee's Pydantic parse), embeddings are forced local (`fastembed`, `sentence-transformers/all-MiniLM-L6-v2`, 384-dim — Cerebras has no embeddings endpoint), and the data/system root is pinned to `~/.studybuddy/cognee/`.
-
-**Two write destinations**, both gated by `MemoryPromotionGate` (`app/services/memory_promotion.py`) so nothing becomes durable memory just because the model said it — assistant output alone can never create persistent memory:
-- **Project memory** — what you're investigating in *this* project. Project-filtered ChromaDB (`project_memory` collection), written via `stage_project_observation()`; requires evidence-backed statements.
-- **Student profile** — durable, cross-project traits. Cognee's `research_profile` dataset, written via `stage_profile_observation()` → `cognee.remember()` (cheap — writes only to Cognee's session cache, no graph rebuild yet); non-explicit signals require recurrence across ≥2 projects before promotion.
-
-**Flush**: `flush_project()` → `cognee.improve(dataset="research_profile", session_ids=[project_id])` is the expensive step that actually runs Cognee's add+cognify pipeline and commits the session cache into the permanent graph. This only runs at Commit (`COMMIT_PROJECT`), in the background, not on every turn.
-
-**Read**: `query_prior_knowledge()` (`app/services/student_memory.py`) is the single boundary every agent goes through — `cognee.recall(query_type=SearchType.GRAPH_COMPLETION | SearchType.TEMPORAL, only_context=True, ...)`, `only_context=True` skipping Cognee's own answer-synthesis since callers just want raw context. A `DatabaseNotCreatedError` / "No data found" is treated as a healthy empty state (fresh install, no Commit yet), not a failure.
-
-**Four consumers, four structural effects** — this is the actual mechanism behind "day 10 feels different from day 1":
-
-| Agent | Reads | Structural effect |
-|---|---|---|
-| Brain Agent | prior knowledge before building the tree | tags each section `new` / `review` / `scaffold`; collapses mastered ground, **inserts** scaffold nodes for revealed gaps, orders known→new |
-| Evaluator (idea-observer) | cross-session trajectory at Commit | judges ideas against history ("still conflates X as in an earlier session", "moved from what-is to why here") instead of scoring the session in isolation |
-| Tutor | per-concept memory on lesson open | adapts what a lesson leans into vs. skims, per concept, per student |
-| Graph Curator | prior context at `COMMIT_PROJECT` | filters "genuine engagement" from "passing mention" before spawning `origin="exploration"` nodes |
-
-Pull Cognee out and the Brain Agent produces an identical tree on day 1 and day 10 — memory reshapes what gets *built* and what gets *judged against*, not just prompt tone.
-
-</details>
-
----
-
-## Features
-
-## What Works In This Build
+</summary>
 
 ### Project Start Window
 
@@ -197,14 +103,184 @@ Pull Cognee out and the Brain Agent produces an identical tree on day 1 and day 
 - Runs generated HTML in a sandboxed iframe.
 - Repairs runtime errors through `/sandbox/repair`.
 
-### Local Memory And Agent Skills
+### Local Memory Layers
 
-![TODO: memory/settings/skills screenshot](assets/screenshots/09-memory-and-skills.png)
+![TODO: memory/settings/skills screenshot](assets/screenshots/09-memory.png)
 
 - Cognee memory lives locally under `~/.studybuddy/cognee/`.
 - Embeddings run locally through fastembed / sentence-transformers.
 - Memory failures are surfaced as degraded/unavailable instead of silently becoming plain RAG.
 - `research-memory-reviewer` is loaded as Cognee skill content for project memory review.
+
+### Signoz Observability Layers
+
+![screenshot](assets/screenshots/10-signoz1.png)
+![screenshot](assets/screenshots/11-signoz2.png)
+
+</details>
+
+---
+
+<details><summary>
+
+## Built With GPT-5.6 And Codex
+
+</summary>
+
+**GPT-5.6 in Codex was ResearchMate's primary development partner.**
+
+During development, GPT-5.6 in Codex worked inside the repository to inspect the full-stack system, challenge design assumptions, turn decisions into implementation plans, edit code and tests, diagnose failures, and keep the architecture documentation aligned with the shipped product.
+
+ResearchMate was developed through a combination of specification-driven development, custom agent harnesses, and goal-bounded loop engineering.
+
+Before implementation, major features were expressed as specifications defining their purpose, architectural boundaries, interfaces, failure conditions, and acceptance criteria. This was particularly important for systems such as layered memory, citation exploration, PDF-region analysis, visualization, and agent orchestration, where a locally correct implementation could still violate a wider product invariant.
+
+Codex, powered by GPT-5.6, was then used as an engineering agent rather than only as a code-completion tool. Work was divided into bounded objectives and delegated through task-specific subagents and harnesses. Depending on the feature, these agents could inspect the existing architecture, propose a plan, implement changes, run targeted tests, inspect failures, and perform another revision.
+
+This created a controlled engineering loop:
+
+- establish a concrete goal and repository context;
+
+- constrain the work using the relevant specification;
+
+- implement the smallest coherent change;
+
+- verify it through tests, static checks, runtime evidence, or UI behavior;
+
+- review the result against the original acceptance criteria;
+
+- either revise with the new evidence or terminate the loop.
+
+Model reasoning effort was allocated according to the risk and ambiguity of the task. Light reasoning was used for narrow execution work whose design had already been established. Medium reasoning was used for debugging, test failures, refactoring, and code review. High reasoning was reserved for system architecture, specification design, failure analysis, and decisions involving several interacting subsystems.
+
+The [custom subagents](.codex/agents/) were able to implement their coding, exploratory tasks with little supervision. Their role was to pursue a tightly defined goal and return evidence. Architectural direction, scope control, acceptance criteria, security boundaries, and the final decision to retain or reject an implementation remained human-controlled.
+
+This workflow made it possible to develop several complex systems in parallel without treating generated code as correct by default. The important output of each loop was therefore not merely a patch, but a patch accompanied by enough evidence to justify moving the feature to its next lifecycle state.
+
+### A Few Key decisions made with Codex
+
+| Decision | Why it mattered |
+|---|---|
+| Replace disposable sessions with persistent **projects** | Research accumulates; papers, annotations, history, and memory need a durable scope. |
+| Make memory **load-bearing** | The product test became: day 10 should behave differently from day 1. Project observations belong in Chroma; only durable cross-project learner signals belong in Cognee. |
+| Replace mastery scores with an **idea-observer** | Source-cited qualitative observations and explicit `ongoing` / `completed` states are more honest than fabricated numeric understanding. |
+| Make SQLite/FTS5 canonical and Chroma the dense index | Stable page and bounding-box evidence can support citations, graph anchors, deletion, and rebuilds without trusting model prose or vector metadata as truth. |
+| Keep external papers transient until an explicit add | Recommendations cannot silently become project truth; acquisition must be verified and pass through normal ingestion. |
+| Use strict structured outputs at agent boundaries | Independently developed agents compose through validated contracts; malformed output fails visibly and can be retried. |
+| Surface memory degradation without blocking study | Cognee is important enough to monitor, but an unavailable memory layer should not destroy the grounded paper-reading workflow. |
+
+Human judgment set the absolute product direction and decided trade-offs.
+
+Codex supplied rapid codebase analysis, implementation leverage, adversarial review, and repeatable verification, the difference between using AI to generate snippets and using it as an engineering collaborator across project development lifecycle.
+
+</details>
+
+---
+
+<details><summary>
+
+## Project Motivation
+
+</summary>
+
+Reading research is a long-horizon, accumulating activity but the tools for it have no memory and no shape.
+
+- **Chatbots forget.** A pure-RAG tutor (or a raw LLM) knows only *what the current document says*. Reload the same paper next week and it re-explains what you've mastered, re-asks what you've answered, and never notices you've been stuck on the same idea for three sessions. There is no *you* in the loop.
+- **Material arrives over time, but tools are one-shot.** Real study grows a corpus incrementally - add a chapter today, a problem set next week, connect them later. Session-based tools treat every upload as a disposable, isolated event with no through-line.
+- **LLMs hallucinate, and "it rendered" isn't "it's right."** A model will happily fabricate a citation, a formula, or a visualization that runs cleanly and teaches something false.
+- **"Understanding" gets faked with numbers.** A monotone score bolted onto a graph measures activity, not whether an *idea* actually holds up against the source.
+
+## The Solution
+
+ResearchMate is a grounded, **memory-load-bearing** research partner.
+
+Your material groups into resumable **projects**; a knowledge graph gives it shape; every answer is sourced from *your* content; and a local hybrid graph+vector memory of *how you read, struggle, and explore* underlies every agent - so the lab rearranges itself around **this** learner and **this** research direction, not just the document open right now.
+
+```mermaid
+flowchart LR
+  U["Upload your material<br/>(grouped into Projects)"] --> G["Auto-extracted<br/>Knowledge Graph"]
+  G --> S["Workspace: Wiki · Chat<br/>Pair Buddy · Citation Graph"]
+  S --> C["Commit"]
+  C --> M[("Cognee memory<br/>day 10 &gt; day 1")]
+  M -.->|"read before every action<br/>(Brain · Tutor · Evaluator · Curator)"| G
+```
+
+- **Grounded-only.** Agents organises and rephrases *your* material and cites every claim (`[Source: file, chunk N]`); it never invents facts from its weights (except explicitly-cited web results in Net mode).
+- **Memory changes behavior, not just prompts.** The Brain restructures the curriculum on your history, the Tutor adapts per-concept, the Evaluator judges your ideas against your trajectory, and the Graph Curator spawns nodes for what you explored off-path (detailed below).
+- **Ideas judged against sources, students never scored.** Two honest node states (`ongoing` / `completed`) and a cited-prose *idea-observer* replace fabricated mastery numbers.
+- **Hallucination-resistant by construction.** Verbatim, self-checking anchors and a plan→QC→code→QC visual loop make fabricated content *unusable*, not merely discouraged.
+
+</details>
+
+---
+
+## Cognee: the memory that makes it a study *partner*
+
+The single most important thing about ResearchMate is that it doesn't start from zero every time.
+
+RAG alone (ChromaDB, here) only knows **what the uploaded material says**.
+
+Reload the same paper next week and a pure-RAG tutor re-teaches what you've mastered, re-asks what you've answered, and never notices you've been stuck on the same idea across three sessions.
+
+[**Cognee**](https://www.cognee.ai/) is the layer that closes that gap, it remembers **how *this* student thinks**, persisted locally as a hybrid knowledge graph + vectors, and it is **load-bearing, not a bolt-on**: pull Cognee out and the app behaves *differently*, because memory shapes what the agents actually do.
+
+Concretely, memory changes agent behavior at four points:
+
+- **The Brain Agent branches the curriculum *structurally* on memory - it doesn't just read it as context.** Before a single node is drawn, `query_prior_knowledge()` recalls what you've engaged before, and the tree is **restructured**: ground you've mastered is collapsed or omitted, a **scaffold** node is inserted where your history reveals a gap, and sections are ordered from known → new. Nodes carry a `memory_tag` (`new` / `review` / `scaffold`) so the reshaping is visible in the graph itself - a returning student literally gets a different tree.
+- **The Evaluator is a memory *reader*, not just a writer.** At Commit it judges each idea against your **trajectory** - "still conflates X as in an earlier session", "moved from *what-is* to *why* questions here" - not the current session in isolation. It's an **idea-observer**: it writes grounded, cited prose observations about your *ideas* (`cognee.remember()`), never a fabricated score.
+- **The Tutor adapts per-concept from your cross-document history.** Opening a lesson pulls that concept's memory and adapts - skimming what you have, leaning into what you've struggled with - instead of teaching every student the same words.
+- **A dedicated Graph Curator reads Cognee** to tell genuine engagement (an idea you actually developed) from a passing mention, and spawns new, distinctly-coloured "exploration" nodes for what you discovered off the planned path.
+
+```mermaid
+flowchart TB
+  subgraph READ["READ - before acting: query_prior_knowledge() → recall(INSIGHTS)"]
+    B["Brain Agent<br/>branches the curriculum structurally"]
+    T["Tutor<br/>adapts each lesson per-concept"]
+    E["Evaluator<br/>judges ideas against your trajectory"]
+  end
+  B & T & E --> J["Interaction Journal"]
+  J -->|"Commit"| OBS["Idea-Observer<br/>cited prose observations (no scores)"]
+  J -->|"Commit"| CUR["Graph Curator<br/>spawns exploration nodes"]
+  OBS -->|"remember() + improve()"| COG[("Cognee<br/>~/.studybuddy/cognee")]
+  CUR --> COG
+  COG -.->|"feeds the next READ"| READ
+```
+
+And it never leaves the machine.
+
+Cognee's data root is pinned to `~/.studybuddy/cognee/` (LanceDB for vectors, SQLite for relational metadata), and even its *embedding model* runs locally (`fastembed` / `sentence-transformers`) so a student's learning history is only ever on disk and in the grounded LLM calls that read and write it.
+
+Without Cognee, ResearchMate is a well-built single-session RAG tutor. With it, **day 10 is structurally smarter than day 1** - which is the whole point of a study *partner*.
+
+<details>
+<summary><strong>Cognee memory internals — bootstrap, write/flush, and the day-10-vs-day-1 mechanism</strong></summary>
+
+**Bootstrap** (`app/main.py` lifespan, `app/services/cognee_bootstrap.py`): Cerebras is aliased as an OpenAI-compatible LiteLLM provider (`llm_model="openai/gemma-4-31b"`, Cerebras's own base URL), `llm_instructor_mode="json_schema_mode"` is forced (Cerebras doesn't reliably support instructor's default TOOLS-mode extraction, so without this Gemma can emit markdown-fenced JSON that fails Cognee's Pydantic parse), embeddings are forced local (`fastembed`, `sentence-transformers/all-MiniLM-L6-v2`, 384-dim — Cerebras has no embeddings endpoint), and the data/system root is pinned to `~/.studybuddy/cognee/`.
+
+**Two write destinations**, both gated by `MemoryPromotionGate` (`app/services/memory_promotion.py`) so nothing becomes durable memory just because the model said it — assistant output alone can never create persistent memory:
+
+- **Project memory** what you're investigating in *this* project. Project-filtered ChromaDB (`project_memory` collection), written via `stage_project_observation()`; requires evidence-backed statements.
+  
+- **Student profile** — durable, cross-project traits. Cognee's `research_profile` dataset, written via `stage_profile_observation()` → `cognee.remember()` (cheap — writes only to Cognee's session cache, no graph rebuild yet); non-explicit signals require recurrence across ≥2 projects before promotion.
+
+**Flush**: `flush_project()` → `cognee.improve(dataset="research_profile", session_ids=[project_id])` is the expensive step that actually runs Cognee's add+cognify pipeline and commits the session cache into the permanent graph. This only runs at Commit (`COMMIT_PROJECT`), in the background, not on every turn.
+
+**Read**: `query_prior_knowledge()` (`app/services/student_memory.py`) is the single boundary every agent goes through — `cognee.recall(query_type=SearchType.GRAPH_COMPLETION | SearchType.TEMPORAL, only_context=True, ...)`, `only_context=True` skipping Cognee's own answer-synthesis since callers just want raw context. A `DatabaseNotCreatedError` / "No data found" is treated as a healthy empty state (fresh install, no Commit yet), not a failure.
+
+**Four consumers, four structural effects** — this is the actual mechanism behind "day 10 feels different from day 1":
+
+| Agent | Reads | Structural effect |
+|---|---|---|
+| Brain Agent | prior knowledge before building the tree | tags each section `new` / `review` / `scaffold`; collapses mastered ground, **inserts** scaffold nodes for revealed gaps, orders known→new |
+| Evaluator (idea-observer) | cross-session trajectory at Commit | judges ideas against history ("still conflates X as in an earlier session", "moved from what-is to why here") instead of scoring the session in isolation |
+| Tutor | per-concept memory on lesson open | adapts what a lesson leans into vs. skims, per concept, per student |
+| Graph Curator | prior context at `COMMIT_PROJECT` | filters "genuine engagement" from "passing mention" before spawning `origin="exploration"` nodes |
+
+Pull Cognee out and the Brain Agent produces an identical tree on day 1 and day 10 — memory reshapes what gets *built* and what gets *judged against*, not just prompt tone.
+
+</details>
+
+---
 
 ### Privacy
 
@@ -302,37 +378,6 @@ $env:STT_MODEL_PATH = "$env:LOCALAPPDATA\pywhispercpp\pywhispercpp\models\ggml-b
 .\.venv\Scripts\python.exe -m app.benchmarks.stt_offline_benchmark --vad none,silero
 ```
 
-Voice benchmark logs are split by purpose under `logs/voice/`:
-
-| File | What goes there |
-|---|---|
-| `browser_pipeline.jsonl` | Real app dictation: browser recording, WAV prep, websocket roundtrip, backend VAD, STT result |
-| `offline_model_benchmark.jsonl` | Fixed WAV benchmarks for comparing STT models and VAD engines |
-| `vad_benchmark.jsonl` | Reserved for VAD-only benchmark rows |
-| `errors.jsonl` | Frontend/backend voice telemetry errors |
-| `archive/` | Old benchmark runs, including the legacy single-file log |
-
-For fixed audio benchmarks, put real recordings under `benchmarks/audio/raw/`. The runner scans every `*.wav` recursively, normalizes each file to 16 kHz mono signed 16-bit PCM WAV under `benchmarks/audio/normalized/`, optionally writes VAD-processed audio under `benchmarks/audio/processed/`, then runs STT.
-
-```powershell
-cd backend
-.\.venv\Scripts\python.exe -m app.benchmarks.stt_offline_benchmark --vad none,silero
-```
-
-Benchmark manifest entries live in `benchmarks/stt_clips.json`. For clips that include recording instructions, keep the spoken target separate:
-
-```json
-{
-  "clip_id": "en_vad_research_pause_04",
-  "path": "benchmarks/audio/raw/en_vad_research_pause_04.wav",
-  "recording_instruction": "Stay silent for two seconds, then say the expected text.",
-  "expected_text": "Explain why self attention is more parallelizable than recurrence.",
-  "category": "vad_pause"
-}
-```
-
-Browser VAD is online but non-destructive: it controls UX and telemetry only. Backend VAD is the authoritative preprocessing layer and is opt-in for live dictation through `STT_VAD_ENGINE=none|ten|silero`; default is `none`.
-
 ---
 
 ## Docker
@@ -351,53 +396,6 @@ Images are built on pull requests and pushed to GitHub Container Registry on pus
 
 ---
 
-## 🚀 Full Deployment (No Installer)
-
-ResearchMate does not ship a packaged installer/executable -> it's designed to be cloned and run as a standalone desktop app straight from source. This is the same three processes described above (Electron shell, Vite-built frontend, FastAPI backend), just run in production mode instead of `npm run dev`'s hot-reloading dev servers.
-
-<details>
-<summary>Click to expand -> clone, build, and launch as a standalone desktop app</summary>
-
-```bash
-# 1. Clone
-git clone https://github.com/solusops/StudyBuddy.git
-cd StudyBuddy
-
-# 2. Dependencies
-npm install
-# Installs root + frontend Node workspaces and syncs backend Python deps.
-
-# 4. API keys
-cp backend/.env.example backend/.env
-# Edit backend/.env:
-#   CEREBRAS_API_KEY=csk-...       (required)
-#   TAVILY_API_KEY=tvly-...        (optional -> enables Net Support mode)
-#   YOUTUBE_API_KEY=...            (optional -> enables Deep Dive)
-# Keys can also be entered later from the in-app Setup screen -> it writes back to this same file.
-
-# 5. Build the frontend for production (Vite dev server is not used in this flow)
-npm run build:frontend
-
-# 6. Activate the backend's uv-managed virtualenv in this shell
-#    (electron/main.js spawns a plain `python` process -> it must resolve to the
-#    venv's interpreter, which is what has all backend dependencies installed)
-#    Windows (PowerShell):
-.\backend\.venv\Scripts\Activate.ps1
-#    Windows (cmd.exe):
-backend\.venv\Scripts\activate.bat
-#    macOS / Linux:
-source backend/.venv/bin/activate
-
-# 7. Launch the desktop shell (production mode: loads frontend/dist, not localhost:5173)
-npx electron .
-```
-
-Re-running the app after the first setup only requires steps 6 and 7 (re-activate the venv in your shell, then `npx electron .`) unless you `git pull` new backend dependencies or frontend changes, in which case re-run `npm install` / `npm run build:frontend` first.
-
-</details>
-
----
-
 ## How To Use
 
 1. Open ResearchMate.
@@ -411,34 +409,6 @@ Re-running the app after the first setup only requires steps 6 and 7 (re-activat
 9. Use Pair Buddy for Socratic/Feynman-style explanation practice.
 10. Open Citation Graph to inspect paper-to-paper relationships.
 11. Commit when you want ResearchMate to write observations into memory and update the project.
-
----
-
-## Built With GPT-5.6 And Codex
-
-**GPT-5.6 in Codex was our development partner; it is not the model serving students at runtime.** The shipped app uses Gemma 4 on Cerebras for product inference. We used GPT-5.6 through Codex to turn an evolving research-product idea into reviewed architecture, incremental implementation plans, production code, tests, and documentation inside the repository.
-
-### Where Codex accelerated the workflow
-
-- **Repository-scale orientation and audits:** Codex traced behavior across Electron, React/Zustand, FastAPI/WebSockets, SQLite/FTS5, Chroma, and Cognee, then compared the implementation with the design notes. This exposed cases where a feature was visually present but not yet load-bearing.
-- **Architecture-to-code translation:** GPT-5.6 helped break the StudyBuddy-to-ResearchMate redesign into foundation-first changes: projects before long-horizon memory, canonical evidence before retrieval features, and explicit Commit semantics before adaptation.
-- **Parallel agent and contract work:** Codex helped implement and review strict Pydantic/TypeScript boundaries, WebSocket event flows, evidence-backed memory promotion, citation/paper workflows, visual pipelines, and voice/STT benchmarking without collapsing those concerns into one agent prompt.
-- **Fast verification loops:** Codex wrote and ran focused pytest/Vitest coverage, reproduced failures, inspected dependency APIs, and kept implementation notes beside the code. The repository's test suites and architecture documents are artifacts of that loop, not post-hoc descriptions.
-- **Documentation and decision memory:** Long design sessions were consolidated into dated specs and plans under [`docs/notes/`](docs/notes/) and [`docs/superpowers/`](docs/superpowers/), allowing later work to preserve decisions and identify superseded branches instead of repeatedly rediscovering context.
-
-### Key decisions made with Codex
-
-| Decision | Why it mattered |
-|---|---|
-| Move from disposable sessions to persistent **projects** | Research is cumulative; papers, annotations, history, and memory need a durable scope. |
-| Make memory **load-bearing** | The acceptance test became: day 10 must behave differently from day 1. Project observations live in Chroma; only durable cross-project learner signals belong in Cognee. |
-| Replace numeric mastery with an **idea-observer** | Research understanding is better represented by source-cited qualitative observations and explicit `ongoing` / `completed` states than fabricated scores. |
-| Make SQLite/FTS5 canonical and Chroma the dense index | Citations can be reconstructed from stable page/bounding-box evidence rather than model prose or vector metadata. |
-| Keep external papers transient until an explicit add | Recommendations cannot silently become project truth; acquisition must be provider-verified and pass through normal ingestion. |
-| Use strict structured outputs throughout | GPT-generated components compose through validated schemas, while malformed model output fails visibly and can be retried. |
-| Surface memory degradation without blocking study | Cognee is important enough to observe, but an unavailable memory layer should not destroy the grounded reading workflow. |
-
-Codex also accelerated several high-value debugging decisions: forcing Cognee's `json_schema_mode` for reliable Gemma extraction, separating canonical paper evidence from semantic memory, making browser VAD non-destructive after unsafe trimming was observed, and narrowing Citation Graph to uploaded papers with verified edges. Human judgment set the product direction and approved trade-offs; GPT-5.6/Codex supplied rapid codebase analysis, implementation leverage, adversarial review, and repeatable verification.
 
 ---
 
